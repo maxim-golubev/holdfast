@@ -74,7 +74,7 @@ struct RecordingSettings: View {
     @AppStorage(AppSettings.$preventSleep)     private var preventSleep: Bool
 
     private var effectiveEncoder: Binding<Encoder> {
-        Binding(get: { (recordHDR || withAlpha) ? .h265 : encoder }, set: { encoder = $0 })
+        Binding(get: { (recordHDR || withAlpha || encoder == .h265) ? .h265 : .h264 }, set: { encoder = $0 })
     }
 
     var body: some View {
@@ -124,9 +124,6 @@ struct RecordingSettings: View {
                 videoFormat = .mov
                 if recordHDR { recordHDR = false }
             }
-        }
-        .onChange(of: recordHDR) { _, hdr in
-            if hdr && withAlpha { withAlpha = false }
         }
         // A running recording starts or stops listening to the mouse, once the setting is stored
         .onChange(of: highlightMouse) { DispatchQueue.main.async { AppDelegate.shared.updateRecordingMouseMonitor() } }
@@ -246,6 +243,8 @@ struct OutputSettings: View {
     @AppStorage(AppSettings.$showPreview)     private var showPreview: Bool
     @AppStorage(AppSettings.$trimAfterRecord) private var trimAfterRecord: Bool
     @AppStorage(AppSettings.$videoFormat)     private var videoFormat: VideoFormat
+    @State private var settingsWindow: NSWindow?
+    @State private var isChoosingFolder = false
 
     var body: some View {
         Form {
@@ -256,6 +255,7 @@ struct OutputSettings: View {
                         .truncationMode(.middle)
                         .help(saveDirectory)
                     Button("Choose…") { chooseSaveFolder() }
+                        .disabled(isChoosingFolder)
                         .accessibilityLabel("Choose Save Folder")
                 }
                 LabeledContent {
@@ -283,6 +283,11 @@ struct OutputSettings: View {
                 }
             }
         }
+        .background(WindowAccessor(onWindowOpen: { window in
+            settingsWindow = window
+        }, onWindowClose: {
+            settingsWindow = nil
+        }))
     }
 
     private var exampleName: String {
@@ -291,17 +296,20 @@ struct OutputSettings: View {
     }
 
     private func chooseSaveFolder() {
+        guard !isChoosingFolder else { return }
+        isChoosingFolder = true
         let openPanel = NSOpenPanel()
         openPanel.canChooseFiles = false
         openPanel.canChooseDirectories = true
         openPanel.canCreateDirectories = true
         openPanel.directoryURL = URL(fileURLWithPath: saveDirectory, isDirectory: true)
         let apply: (NSApplication.ModalResponse) -> Void = { response in
+            isChoosingFolder = false
             if response == .OK, let path = openPanel.urls.first?.path {
                 saveDirectory = path
             }
         }
-        if let window = NSApp.keyWindow {
+        if let window = settingsWindow, window.isVisible, window.attachedSheet == nil {
             openPanel.beginSheetModal(for: window, completionHandler: apply)
         } else {
             openPanel.begin(completionHandler: apply)

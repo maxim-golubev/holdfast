@@ -4,7 +4,11 @@
 //
 
 import AVFoundation
+import Darwin
 import Foundation
+#if canImport(LAME)
+import LAME
+#endif
 
 /// The audio mix that follows a video recording with system audio and a microphone, or with the process tap and its
 /// backup, and what can be told about a recording an earlier run left behind by opening it. The names of the files
@@ -52,10 +56,18 @@ enum RecordingMixer {
         }
     }
 
-    /// Transfers non-Sendable AVFoundation read handles safely across a single background-queue hop
-    private struct SendableBox<Value>: @unchecked Sendable {
+    /// Transfers non-Sendable AVFoundation handles or dictionaries safely across a single background-queue hop
+    struct SendableBox<Value>: @unchecked Sendable {
         let value: Value
         init(_ value: Value) { self.value = value }
+    }
+
+    /// Thrown when a watchdog-guarded operation stalls. `drained` is false if the background worker was still running
+    /// after the drain timeout, meaning callers must not delete or rename files it may still hold open.
+    struct StallError: LocalizedError {
+        let message: String
+        let drained: Bool
+        var errorDescription: String? { message }
     }
 
     /// Tracks progress of a long-running pass and triggers cancellation if no progress occurs for `limit` seconds.
@@ -64,6 +76,8 @@ enum RecordingMixer {
         private var activity = DispatchTime.now().uptimeNanoseconds
         private var stalled = false
         private var stopped = false
+        private var workerExited = false
+        private var abandoned = false
         private var cancelAction: (() -> Void)?
         private var stallHandler: (() -> Void)?
         private var timer: DispatchSourceTimer?
@@ -97,7 +111,7 @@ enum RecordingMixer {
             guard !stopped else { lock.unlock(); return }
             stallHandler = onStall
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            let interval = max(0.5, min(2.0, limit / 4))
+            let interval = max(0.05, min(2.0, limit / 4))
             timer.schedule(deadline: .now() + interval, repeating: interval)
             timer.setEventHandler { [weak self] in self?.check() }
             self.timer = timer
@@ -121,36 +135,71 @@ enum RecordingMixer {
             handler?()
         }
 
-        func stop() {
+        /// Stops the watchdog and returns whether a stall had already fired.
+        @discardableResult
+        func stop() -> Bool {
             lock.lock()
+            let wasStalled = stalled
             stopped = true
             timer?.cancel()
             timer = nil
             cancelAction = nil
             stallHandler = nil
             lock.unlock()
+            return wasStalled
+        }
+
+        /// Records that the worker has unwound and closed its resources; returns whether the caller already abandoned it.
+        fileprivate func markWorkerExited() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            workerExited = true
+            return abandoned
+        }
+
+        /// Marks the worker abandoned if it has not yet exited; returns true if it is still running.
+        fileprivate func markAbandonedIfNotExited() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if workerExited { return false }
+            abandoned = true
+            return true
         }
     }
 
     /// Runs blocking work on a background queue (off Swift's cooperative pool) under a stall watchdog.
+    /// When the watchdog fires, it invokes `cancelAction` and waits up to `drainTimeout` seconds for the worker to
+    /// unwind and close open files before throwing `StallError`. If the worker is still stuck past `drainTimeout`,
+    /// `StallError.drained` is false and `onAbandonedExit` runs if/when the worker eventually unwinds.
     static func runWithWatchdog<T>(
         limit: TimeInterval = stallLimit,
+        drainTimeout: TimeInterval = 2,
         stallMessage: String = String(format: "Mixing made no progress for %d seconds and was given up.", Int(stallLimit)),
+        onAbandonedExit: (@Sendable () -> Void)? = nil,
         _ work: @escaping @Sendable (StallWatchdog) throws -> T
     ) async throws -> T {
         let boxed: SendableBox<T> = try await withCheckedThrowingContinuation { continuation in
             let gate = OnceGate()
+            let group = DispatchGroup()
             let watchdog = StallWatchdog(limit: limit)
+            group.enter()
             watchdog.start {
+                RecLog.write("Watchdog: \(stallMessage)")
+                let waited = group.wait(timeout: .now() + drainTimeout) == .success
+                let abandoned = !waited && watchdog.markAbandonedIfNotExited()
+                if abandoned {
+                    RecLog.write("Watchdog: worker did not unwind within \(String(format: "%.1f", drainTimeout)) s; deferring cleanup")
+                }
                 if gate.claim() {
-                    RecLog.write("Watchdog: \(stallMessage)")
-                    continuation.resume(throwing: RecordingError(stallMessage))
+                    continuation.resume(throwing: StallError(message: stallMessage, drained: !abandoned))
                 }
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result { SendableBox(try work(watchdog)) }
-                watchdog.stop()
-                if gate.claim() {
+                let wasStalled = watchdog.stop()
+                let wasAbandoned = watchdog.markWorkerExited()
+                group.leave()
+                if wasAbandoned {
+                    onAbandonedExit?()
+                } else if !wasStalled, gate.claim() {
                     continuation.resume(with: result)
                 }
             }
@@ -158,27 +207,31 @@ enum RecordingMixer {
         return boxed.value
     }
 
-    /// Closes `writer`, throwing if it hangs without completing within `timeout` seconds.
-    static func finishWriting(_ writer: AVAssetWriter, timeout: TimeInterval = 120) async throws {
-        let box = SendableBox(writer)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+    /// Runs `start(done)` and returns true if `done` fires within `timeout` seconds, or false on timeout.
+    private static func waitWithTimeout(_ timeout: TimeInterval, start: @escaping (@escaping @Sendable () -> Void) -> Void) async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let gate = OnceGate()
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
             timer.schedule(deadline: .now() + timeout)
             timer.setEventHandler {
                 timer.cancel()
-                if gate.claim() {
-                    RecLog.write("Writer finishWriting timed out after \(Int(timeout)) s")
-                    continuation.resume(throwing: RecordingError("Closing the recording timed out."))
-                }
+                if gate.claim() { continuation.resume(returning: false) }
             }
             timer.resume()
-            box.value.finishWriting {
+            start {
                 timer.cancel()
-                if gate.claim() {
-                    continuation.resume()
-                }
+                if gate.claim() { continuation.resume(returning: true) }
             }
+        }
+    }
+
+    /// Closes `writer`, throwing if it hangs without completing within `timeout` seconds.
+    static func finishWriting(_ writer: AVAssetWriter, timeout: TimeInterval = 120) async throws {
+        let box = SendableBox(writer)
+        let completed = await waitWithTimeout(timeout) { done in box.value.finishWriting { done() } }
+        if !completed {
+            RecLog.write("Writer finishWriting timed out after \(Int(timeout)) s")
+            throw RecordingError("Closing the recording timed out.")
         }
     }
 
@@ -790,20 +843,7 @@ enum RecordingMixer {
 
     /// Waits for `queue` to finish any currently running block, bounded by `timeout` seconds.
     private static func drainQueue(_ queue: DispatchQueue, timeout: TimeInterval) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            let gate = OnceGate()
-            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-            timer.schedule(deadline: .now() + timeout)
-            timer.setEventHandler {
-                timer.cancel()
-                if gate.claim() { continuation.resume() }
-            }
-            timer.resume()
-            queue.async {
-                timer.cancel()
-                if gate.claim() { continuation.resume() }
-            }
-        }
+        _ = await waitWithTimeout(timeout) { done in queue.async { done() } }
     }
 
     // MARK: - The two files of a .qma package
@@ -851,12 +891,12 @@ enum RecordingMixer {
     /// wrong. The rendering runs on a queue of its own.
     @discardableResult
     static func mixPackage(system: URL, microphone: URL, volumes: (system: Float, microphone: Float), levelVoices: Bool = false, to output: URL,
-                           settings: [String: Any]) async throws -> VoiceLeveling.Applied? {
+                           settings: [String: Any], onAbandonedExit: (@Sendable () -> Void)? = nil) async throws -> VoiceLeveling.Applied? {
         let files = [try await PackageFile(system), try await PackageFile(microphone)]
         let levels = [volumes.system, volumes.microphone]
         let box = SendableBox((files: files, settings: settings))
         // Reading and writing block for as long as they take, so on a thread of their own under a stall watchdog
-        return try await runWithWatchdog { watchdog in
+        return try await runWithWatchdog(onAbandonedExit: onAbandonedExit) { watchdog in
             try render(box.value.files, volumes: levels, levelVoices: levelVoices, to: output, settings: box.value.settings, watchdog: watchdog)
         }
     }
@@ -917,6 +957,8 @@ enum RecordingMixer {
         let parts = zip(opened, scales).map { MixedAudio.Part(track: $0.pcm, gain: nil, complement: false, scale: $1) }
         guard let mixed = MixedAudio(parts: parts, frames: frames, limiter: applied == nil ? nil : PeakLimiter(rate: sampleRate)) else { throw failure }
         let outputFile = try AVAudioFile(forWriting: output, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        var outputClosed = false
+        defer { if !outputClosed { outputFile.close() } }
         for file in opened {
             guard file.reader.startReading() else {
                 opened.forEach { $0.reader.cancelReading() }
@@ -956,6 +998,7 @@ enum RecordingMixer {
             watchdog?.noteProgress()
         }) {}
         // Closed here, not when it is released, so that a file that could not be finished fails the checks below
+        outputClosed = true
         outputFile.close()
         if let writing {
             opened.forEach { $0.reader.cancelReading() }
@@ -996,20 +1039,19 @@ enum RecordingMixer {
         }
         let readBuffers = try files.map { _ in try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)) }
         let scratch = try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+        let stallError = RecordingError(String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(stallLimit)))
         // The levels, then the plan
         var levels = [[Float]]()
         for (file, buffer) in zip(files, readBuffers) {
             var blocks = BlockLevels(rate: format.sampleRate, maxSeconds: Double(file.length) / format.sampleRate)
             var interleaved = [Float]()
             while file.framePosition < file.length {
-                if watchdog?.didStall == true {
-                    throw RecordingError(String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(stallLimit)))
-                }
+                if watchdog?.didStall == true { throw stallError }
                 let first = file.framePosition
-                try file.read(into: buffer, frameCount: 4096)
-                guard buffer.frameLength > 0 else { break }
+                let got = try file.readFrames(into: buffer, count: 4096, scratch: scratch)
+                guard got > 0 else { break }
                 interleave(buffer, into: &interleaved)
-                interleaved.withUnsafeBufferPointer { blocks.add($0, frames: Int(buffer.frameLength), channels: Int(format.channelCount), at: first) }
+                interleaved.withUnsafeBufferPointer { blocks.add($0, frames: Int(got), channels: Int(format.channelCount), at: first) }
                 watchdog?.noteProgress()
             }
             levels.append(blocks.finish())
@@ -1017,8 +1059,9 @@ enum RecordingMixer {
         // How far apart the two files hold the same sound; the tap's goes into the merged file that much earlier
         let alignment = try SystemAudioAlignment.measure(tap: levels[0], backup: levels[1], duration: Double(max(files[0].length, files[1].length)) / format.sampleRate,
                                                          rate: format.sampleRate) { source, first, count in
+            if watchdog?.didStall == true { throw stallError }
             watchdog?.noteProgress()
-            return try samples(of: files[source == .tap ? 0 : 1], into: readBuffers[source == .tap ? 0 : 1], from: first, count: count)
+            return try samples(of: files[source == .tap ? 0 : 1], into: readBuffers[source == .tap ? 0 : 1], scratch: scratch, from: first, count: count)
         }
         let shift = AVAudioFramePosition(((alignment.offset ?? 0) * format.sampleRate).rounded())
         var frames = max(0, max(files[0].length - shift, files[1].length))
@@ -1029,8 +1072,9 @@ enum RecordingMixer {
             callLevels = levels[2]
             callAlignment = try SystemAudioAlignment.measure(tap: levels[2], backup: levels[0], duration: Double(max(files[0].length, files[2].length)) / format.sampleRate,
                                                              rate: format.sampleRate, within: SystemAudioAlignment.extent(of: levels[2])) { source, first, count in
+                if watchdog?.didStall == true { throw stallError }
                 watchdog?.noteProgress()
-                return try samples(of: files[source == .tap ? 2 : 0], into: readBuffers[source == .tap ? 2 : 0], from: first, count: count)
+                return try samples(of: files[source == .tap ? 2 : 0], into: readBuffers[source == .tap ? 2 : 0], scratch: scratch, from: first, count: count)
             }
         }
         let callShift = shift + AVAudioFramePosition(((callAlignment?.offset ?? 0) * format.sampleRate).rounded())
@@ -1052,15 +1096,14 @@ enum RecordingMixer {
         let shifts = [shift, 0, callShift]
         // The merge
         let outputFile = try AVAudioFile(forWriting: output, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        var outputClosed = false
+        defer { if !outputClosed { outputFile.close() } }
         let mixed = try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
         var gains = [Float]()
         var cursor = 0
         var position: AVAudioFramePosition = 0
         while position < frames {
-            if watchdog?.didStall == true {
-                outputFile.close()
-                throw RecordingError(String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(stallLimit)))
-            }
+            if watchdog?.didStall == true { throw stallError }
             let count = AVAudioFrameCount(min(4096, frames - position))
             // Where each file's frames begin in this piece, and how many it has for it
             var leads = [Int](), counts = [Int]()
@@ -1069,7 +1112,8 @@ enum RecordingMixer {
                 let first = max(0, from), end = min(file.length, from + AVAudioFramePosition(count))
                 let readCount: Int
                 if end > first {
-                    readCount = try readExact(from: file, at: first, count: AVAudioFrameCount(end - first), into: buffer, scratch: scratch)
+                    if file.framePosition != first { file.framePosition = first }
+                    readCount = Int(try file.readFrames(into: buffer, count: AVAudioFrameCount(end - first), scratch: scratch))
                 } else {
                     buffer.frameLength = 0
                     readCount = 0
@@ -1102,65 +1146,23 @@ enum RecordingMixer {
             position += AVAudioFramePosition(count)
             watchdog?.noteProgress()
         }
+        outputClosed = true
         outputFile.close()
         let longestIndex = merged.enumerated().max { $0.element.length < $1.element.length }?.offset ?? 0
         try verifyConversion(source: sourceURLs[longestIndex], output: output)
         return segments
     }
 
-    /// Reads `wanted` frames starting at `first` from `file` into `buffer`, looping across short reads from compressed
-    /// decoders until `wanted` frames are filled or EOF is reached.
-    private static func readExact(from file: AVAudioFile, at first: AVAudioFramePosition, count wanted: AVAudioFrameCount, into buffer: AVAudioPCMBuffer, scratch: AVAudioPCMBuffer) throws -> Int {
-        buffer.frameLength = 0
-        guard wanted > 0 else { return 0 }
-        if file.framePosition != first { file.framePosition = first }
-        try file.read(into: buffer, frameCount: wanted)
-        var filled = Int(buffer.frameLength)
-        let target = Int(wanted)
-        guard filled > 0 && filled < target, let dest = buffer.floatChannelData, let src = scratch.floatChannelData else {
-            return filled
-        }
-        let channels = Int(buffer.format.channelCount)
-        while filled < target && file.framePosition < file.length {
-            let remaining = AVAudioFrameCount(min(AVAudioFramePosition(target - filled), file.length - file.framePosition))
-            guard remaining > 0 else { break }
-            scratch.frameLength = 0
-            do {
-                try file.read(into: scratch, frameCount: remaining)
-            } catch {
-                // Compressed decoders may hit actual EOF slightly before `file.length` and throw `nilError`
-                if scratch.frameLength == 0 { break }
-                throw error
-            }
-            let got = Int(scratch.frameLength)
-            guard got > 0 else { break }
-            for channel in 0..<channels {
-                dest[channel].advanced(by: filled).update(from: src[channel], count: got)
-            }
-            filled += got
-        }
-        buffer.frameLength = AVAudioFrameCount(filled)
-        return filled
-    }
-
     /// `count` frames of an audio file from frame `first` on (which may be before its start), its channels added up to
     /// one; silence where the file has nothing. `buffer` is what it reads through.
-    private static func samples(of file: AVAudioFile, into buffer: AVAudioPCMBuffer, from first: Int64, count: Int) throws -> [Float] {
+    private static func samples(of file: AVAudioFile, into buffer: AVAudioPCMBuffer, scratch: AVAudioPCMBuffer? = nil, from first: Int64, count: Int) throws -> [Float] {
         var mono = [Float](repeating: 0, count: max(0, count))
         var position = max(0, first)
         let end = min(file.length, first + Int64(count))
-        while position < end && file.framePosition < file.length {
+        while position < end {
             if file.framePosition != position { file.framePosition = position }
-            let remaining = AVAudioFrameCount(min(Int64(buffer.frameCapacity), min(end, file.length) - position))
-            guard remaining > 0 else { break }
-            buffer.frameLength = 0
-            do {
-                try file.read(into: buffer, frameCount: remaining)
-            } catch {
-                if position > max(0, first) && buffer.frameLength == 0 { break }
-                throw error
-            }
-            let frames = Int(buffer.frameLength)
+            let remaining = AVAudioFrameCount(min(Int64(buffer.frameCapacity), end - position))
+            let frames = Int(try file.readFrames(into: buffer, count: remaining, scratch: scratch))
             guard frames > 0, let data = buffer.floatChannelData else { break }
             for channel in 0..<Int(buffer.format.channelCount) {
                 for frame in 0..<frames { mono[Int(position - first) + frame] += data[channel][frame] }
@@ -1238,16 +1240,17 @@ enum RecordingMixer {
         let rate = file.processingFormat.sampleRate
         let step = AVAudioFrameCount(max(1, (rate * timingStep).rounded()))
         let frames = min(file.length, AVAudioFramePosition(rate * timingSeconds))
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: step) else {
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: step),
+              let scratch = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: step) else {
             throw RecordingError("The audio cannot be read to check the mix.")
         }
         var levels = [Double]()
         while file.framePosition < frames {
-            buffer.frameLength = 0
-            try file.read(into: buffer, frameCount: min(step, AVAudioFrameCount(frames - file.framePosition)))
-            guard buffer.frameLength > 0, let data = buffer.floatChannelData else { break }
+            let want = min(step, AVAudioFrameCount(frames - file.framePosition))
+            let got = try file.readFrames(into: buffer, count: want, scratch: scratch)
+            guard got > 0, let data = buffer.floatChannelData else { break }
             let channels = Int(buffer.format.channelCount)
-            let length = Int(buffer.frameLength)
+            let length = Int(got)
             var sum = 0.0
             for channel in 0..<channels {
                 for frame in 0..<length { sum += Double(data[channel][frame]) * Double(data[channel][frame]) }
@@ -1272,7 +1275,8 @@ enum RecordingMixer {
     /// audio at the level of the source the plan took for it where only it had sound: neither missing nor doubled.
     /// With "Level Voices" (`plan.leveling`) those levels are the tracks' times the gains the mix gave them.
     /// `plan` is what the mix returned; without it the system audio's sources are chosen again.
-    static func verify(source: URL, output: URL, unfinished: Bool = false, plan: MixPlan? = nil) async throws {
+    static func verify(source: URL, output: URL, unfinished: Bool = false, plan: MixPlan? = nil,
+                       onAbandonedExit: (@Sendable () -> Void)? = nil) async throws {
         guard FileManager.default.fileExists(atPath: output.path) else { throw RecordingError("The mixed recording was not written.") }
         let raw = AVURLAsset(url: source)
         let mixed = AVURLAsset(url: output)
@@ -1335,7 +1339,7 @@ enum RecordingMixer {
         }
         guard layout.system != nil else { return }
         let checkBox = SendableBox((layout: layout, raw: raw, mixedAudio: mixedAudio, mixed: mixed, plan: used))
-        try await runWithWatchdog { watchdog in
+        try await runWithWatchdog(onAbandonedExit: onAbandonedExit) { watchdog in
             let v = checkBox.value
             try checkLevels(v.layout, in: v.raw, mixed: v.mixedAudio, in: v.mixed, plan: v.plan, seconds: rawSeconds, watchdog: watchdog)
         }
@@ -1355,6 +1359,120 @@ enum RecordingMixer {
             throw RecordingError(String(format: "The converted file is %.1f s long, the recording %.1f s.", outputSeconds, sourceSeconds))
         }
     }
+
+    #if canImport(LAME)
+    /// Encodes `source` to MP3 at `bitrate` kbit/s into `destination` via LAME directly. Uses the shared
+    /// `AVAudioFile.readFrames` helper for EOF/short-read safety, always flushes LAME's tail, validates every LAME
+    /// return code and every POSIX `write`, and updates `watchdog` on every chunk.
+    static func encodeToMP3(source: URL, destination: URL, bitrate: Int, watchdog: StallWatchdog? = nil) throws {
+        let sourceFile = try AVAudioFile(forReading: source)
+        guard sourceFile.length > 0 else {
+            throw RecordingError("The recording has no audio to convert.")
+        }
+        let format = sourceFile.processingFormat
+        let channels = Int(format.channelCount)
+        guard channels == 1 || channels == 2, format.sampleRate > 0,
+              format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else {
+            throw RecordingError("Unsupported audio format for MP3 conversion.")
+        }
+        guard let lame = lame_init() else {
+            throw RecordingError("Could not initialize the MP3 encoder.")
+        }
+        defer { lame_close(lame) }
+
+        lame_set_in_samplerate(lame, Int32(format.sampleRate.rounded()))
+        lame_set_out_samplerate(lame, 48000)
+        lame_set_quality(lame, 2)
+        lame_set_num_channels(lame, Int32(channels))
+        lame_set_brate(lame, Int32(bitrate))
+        guard lame_init_params(lame) >= 0 else {
+            throw RecordingError("Could not configure the MP3 encoder.")
+        }
+
+        let frameCount: AVAudioFrameCount = 8192
+        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount),
+              let scratchBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
+            throw RecordingError("Could not allocate an audio buffer for MP3 conversion.")
+        }
+        // LAME worst-case output size: 1.25 * out_samples + 7200 (accounting for upsampling to 48 kHz)
+        let outFrames = ceil(Double(frameCount) * max(1.0, 48000.0 / format.sampleRate))
+        let mp3Capacity = Int(outFrames * 1.25) + 7200
+        var mp3Buffer = [UInt8](repeating: 0, count: mp3Capacity)
+
+        let fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        defer { if !closed { _ = Darwin.close(fd) } }
+
+        func writeAll(_ bytes: UnsafePointer<UInt8>, count: Int) throws {
+            var written = 0
+            while written < count {
+                let result = Darwin.write(fd, bytes.advanced(by: written), count - written)
+                if result < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                if result == 0 {
+                    throw RecordingError("The MP3 file could not be written completely.")
+                }
+                written += result
+            }
+        }
+
+        while sourceFile.framePosition < sourceFile.length {
+            if watchdog?.didStall == true {
+                throw RecordingError(String(format: "Converting to MP3 made no progress for %d seconds and was given up.", Int(stallLimit)))
+            }
+            let readFrames = try sourceFile.readFrames(into: pcmBuffer, count: frameCount, scratch: scratchBuffer)
+            if readFrames == 0 { break }
+
+            guard let floatData = pcmBuffer.floatChannelData else {
+                throw RecordingError("Unsupported PCM buffer format for MP3 conversion.")
+            }
+            let left = floatData[0]
+            let right = channels >= 2 ? floatData[1] : floatData[0]
+            let encoded: Int32 = try mp3Buffer.withUnsafeMutableBufferPointer { out in
+                guard let outBase = out.baseAddress else {
+                    throw RecordingError("Could not access the MP3 output buffer.")
+                }
+                return lame_encode_buffer_ieee_float(lame, left, right, Int32(readFrames), outBase, Int32(out.count))
+            }
+            guard encoded >= 0 else {
+                throw RecordingError("The MP3 encoder failed (error \(encoded)).")
+            }
+            if encoded > 0 {
+                try mp3Buffer.withUnsafeBufferPointer { out in
+                    guard let base = out.baseAddress else { throw RecordingError("Could not access the MP3 output buffer.") }
+                    try writeAll(base, count: Int(encoded))
+                }
+            }
+            watchdog?.noteProgress()
+        }
+
+        let flushed: Int32 = try mp3Buffer.withUnsafeMutableBufferPointer { out in
+            guard let outBase = out.baseAddress else {
+                throw RecordingError("Could not access the MP3 output buffer.")
+            }
+            return lame_encode_flush(lame, outBase, Int32(out.count))
+        }
+        guard flushed >= 0 else {
+            throw RecordingError("The MP3 encoder failed while flushing (error \(flushed)).")
+        }
+        if flushed > 0 {
+            try mp3Buffer.withUnsafeBufferPointer { out in
+                guard let base = out.baseAddress else { throw RecordingError("Could not access the MP3 output buffer.") }
+                try writeAll(base, count: Int(flushed))
+            }
+        }
+
+        closed = true
+        if Darwin.close(fd) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+    #endif
 
     /// A sound below this (-60 dBFS) counts as silence
     private static let silence = 0.001
@@ -1471,6 +1589,10 @@ enum RecordingMixer {
         var samples = [Float]()
         let rmsStartFrame = rmsStart.flatMap { frameIndex(seconds: $0) }
         while let buffer = output.copyNextSampleBuffer() {
+            if watchdog?.didStall == true {
+                reader.cancelReading()
+                throw RecordingError(String(format: "Verifying the mix made no progress for %d seconds and was given up.", Int(stallLimit)))
+            }
             guard let frames = TrackPCM.copy(buffer, into: &samples) else { continue }
             let length = frames * 2
             let firstFrame = frameIndex(seconds: CMTimeGetSeconds(buffer.presentationTimeStamp))
@@ -1864,5 +1986,73 @@ struct BlockLevels {
 
     func finish() -> [Float] {
         return zip(sums, counts).map { $1 > 0 ? Float(($0 / Double($1)).squareRoot()) : 0 }
+    }
+}
+
+extension AVAudioFile {
+    /// Whether `error` is the `Foundation._GenericObjCError` (code 0, `nilError`) thrown by `AVAudioFile.read` when a
+    /// compressed decoder reaches actual EOF at or slightly before `length`.
+    static func isEOFError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == "Foundation._GenericObjCError" && nsError.code == 0
+    }
+
+    /// Reads up to `count` frames into `buffer`, clamped to `length - framePosition` and `buffer.frameCapacity`.
+    /// Loops across short reads from compressed decoders until `count` frames are filled or EOF is reached.
+    /// Only `_GenericObjCError` code 0 with zero frames decoded is treated as EOF; real I/O or decode errors propagate.
+    @discardableResult
+    func readFrames(into buffer: AVAudioPCMBuffer, count: AVAudioFrameCount, scratch: AVAudioPCMBuffer? = nil) throws -> AVAudioFrameCount {
+        buffer.frameLength = 0
+        let available = length - framePosition
+        guard available > 0, count > 0, buffer.frameCapacity > 0 else { return 0 }
+        let target = min(count, buffer.frameCapacity, AVAudioFrameCount(min(AVAudioFramePosition(AVAudioFrameCount.max), available)))
+        guard target > 0 else { return 0 }
+        do {
+            try read(into: buffer, frameCount: target)
+        } catch {
+            if AVAudioFile.isEOFError(error) && buffer.frameLength == 0 {
+                return 0
+            }
+            throw error
+        }
+        var filled = buffer.frameLength
+        if filled == 0 || filled >= target {
+            return filled
+        }
+        guard !buffer.format.isInterleaved, let dest = buffer.floatChannelData else { return filled }
+        let channels = Int(buffer.format.channelCount)
+        var continuation = scratch
+        while filled < target && framePosition < length {
+            let left = length - framePosition
+            let wanted = min(target - filled, AVAudioFrameCount(min(AVAudioFramePosition(AVAudioFrameCount.max), left)))
+            guard wanted > 0 else { break }
+            let chunk: AVAudioPCMBuffer
+            if let existing = continuation {
+                chunk = existing
+            } else if let allocated = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: wanted) {
+                continuation = allocated
+                chunk = allocated
+            } else {
+                break
+            }
+            let step = min(wanted, chunk.frameCapacity)
+            chunk.frameLength = 0
+            do {
+                try read(into: chunk, frameCount: step)
+            } catch {
+                if AVAudioFile.isEOFError(error) && chunk.frameLength == 0 {
+                    break
+                }
+                throw error
+            }
+            let got = chunk.frameLength
+            guard got > 0, let src = chunk.floatChannelData else { break }
+            for channel in 0..<channels {
+                dest[channel].advanced(by: Int(filled)).update(from: src[channel], count: Int(got))
+            }
+            filled += got
+        }
+        buffer.frameLength = filled
+        return filled
     }
 }

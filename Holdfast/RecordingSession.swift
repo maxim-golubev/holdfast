@@ -21,7 +21,8 @@ enum RecordingState {
 
 enum StreamType: Int { case screen, window, windows, application, screenarea, systemaudio }
 
-/// The capture of a recording as its session uses it (`CaptureSource`). Main thread.
+/// The capture of a recording as its session uses it (`CaptureSource`). Main thread, except `currentTapGeneration`
+/// which is read on the sample queue when the writer reports a silent tap.
 protocol RecordingCapture: AnyObject {
     /// `done` is called, on any thread, when no more buffers are delivered
     func stop(_ done: @escaping (Error?) -> Void)
@@ -29,8 +30,17 @@ protocol RecordingCapture: AnyObject {
     func releaseStream()
     /// The process tap runs and hears nothing (`SilentTap`): it is to be built again
     func rebuildDeafTap()
+    /// Generation of the process tap currently delivering, captured on the sample queue to drop stale rebuilds
+    var currentTapGeneration: Int? { get }
+    /// Rebuilds the process tap only when its current generation still matches `generation` (or always when nil)
+    func rebuildDeafTap(generation: Int?)
     /// The process tap that was rebuilt for that delivers sound again
     func tapHeardAgain()
+}
+
+extension RecordingCapture {
+    var currentTapGeneration: Int? { nil }
+    func rebuildDeafTap(generation: Int?) { rebuildDeafTap() }
 }
 
 /// The writer of a recording as its session and its monitor use it (`MovieWriter`). Sample queue.
@@ -154,6 +164,8 @@ final class RecordingSession: @unchecked Sendable {
     @MainActor private var standingNotice: String?
     /// When the capture began to run. A stop right after it that recorded nothing is a cancelled start, not a failure.
     @MainActor private var enteredRecording: Date?
+    /// Wall-clock limit for `stopCapture(_:)` before proceeding to finish the writer (5 s in production)
+    @MainActor var stopCaptureTimeout: TimeInterval = 5
     /// What was set up for the running recording and is undone when it is stopped
     @MainActor private var undo = [@MainActor () -> Void]()
     private let stateChanged: @MainActor (RecordingSession, RecordingState) -> Void
@@ -162,6 +174,8 @@ final class RecordingSession: @unchecked Sendable {
     // MARK: - Sample queue
 
     private var writer: RecordingWriter?
+    /// Weak mirror of `capture` confined to the sample queue so `tapSilent` can read `currentTapGeneration` without touching `@MainActor` state
+    private weak var queueCapture: RecordingCapture?
     /// Set when Save Frame found no picture written yet: the next complete frame is saved
     private var wantsPicture = false
 
@@ -233,6 +247,7 @@ final class RecordingSession: @unchecked Sendable {
     @MainActor
     func attach(_ capture: RecordingCapture) {
         self.capture = capture
+        queue.sync { self.queueCapture = capture }
     }
 
     /// Shows `notice` as this recording's warning for as long as it runs, whenever no track warning is up
@@ -252,9 +267,15 @@ final class RecordingSession: @unchecked Sendable {
             if SystemAudioSelection.deafNotice.take() { environment.notify(SystemAudioSelection.noticeTitle, SystemAudioSelection.deafNoticeText) }
             return
         }
+        let generation: Int?
+        if case .rebuild = action {
+            generation = queueCapture?.currentTapGeneration
+        } else {
+            generation = nil
+        }
         DispatchQueue.main.async {
             switch action {
-            case .rebuild: self.capture?.rebuildDeafTap()
+            case .rebuild: self.capture?.rebuildDeafTap(generation: generation)
             case .hears: self.capture?.tapHeardAgain()
             case .notice, .none: break
             }
@@ -309,6 +330,7 @@ final class RecordingSession: @unchecked Sendable {
         queue.sync {
             discarded = queueWriter
             queueWriter = nil
+            queueCapture = nil
             wantsPicture = false
             monitor.stop()
         }
@@ -479,7 +501,7 @@ final class RecordingSession: @unchecked Sendable {
         environment.tearDown()
         isPaused = false
         startTime = nil
-        // Nil when the stream stopped by itself
+        // Taken here so `stopCapture` awaits stream and tap teardown before `takeWriter()` finishes the writer
         let capture = self.capture
         self.capture = nil
         statusChanged(self)
@@ -490,7 +512,7 @@ final class RecordingSession: @unchecked Sendable {
             let finished = await takeWriter()
             state = .finalizing
             // Works from `recording` and what the writer handed over, not from settings
-            await environment.save(self, recording, finished, earlyReason, cancelled)
+            await environment.save(self, recording, finished, earlyReason ?? finished.finishError, cancelled)
             allowSleep()
             state = .idle
         }
@@ -504,19 +526,22 @@ final class RecordingSession: @unchecked Sendable {
     @MainActor
     private func stopCapture(_ capture: RecordingCapture) async {
         let captureOver: @Sendable () -> Void = { [queue, monitor] in queue.async { monitor.stop() } }
+        let timeoutSeconds = stopCaptureTimeout
         let timedOut: Bool = await completion { done in
+            let timer = DispatchWorkItem {
+                captureOver()
+                done(true)
+            }
             capture.stop { error in
+                timer.cancel()
                 if let error = error { RecLog.write("Stopping the capture: \(error.localizedDescription)") }
                 captureOver()
                 done(false)
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-                captureOver()
-                done(true)
-            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timer)
         }
         if timedOut {
-            RecLog.write("Stopping the capture timed out after 5 s; continuing to close the recording")
+            RecLog.write("Stopping the capture timed out after \(Int(timeoutSeconds.rounded())) s; continuing to close the recording")
         }
     }
 
@@ -528,6 +553,7 @@ final class RecordingSession: @unchecked Sendable {
             queue.async {
                 self.monitor.stop()
                 self.wantsPicture = false
+                self.queueCapture = nil
                 let taken = self.queueWriter
                 self.queueWriter = nil
                 // Cannot be missing: a recording that is being stopped has its writer, which may have no file
@@ -556,7 +582,7 @@ func completion<T: Sendable>(of body: @escaping (@escaping @Sendable (T) -> Void
 
 /// Runs `operation` with a wall-clock bound of `seconds`, throwing `RecordingError(message)` if it does not finish
 /// in time. Calls after the first completion are ignored.
-func withTimeout(seconds: TimeInterval, message: String, operation: @escaping () async throws -> Void) async throws {
+func withTimeout(seconds: TimeInterval, message: String, operation: @escaping @Sendable () async throws -> Void) async throws {
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
         let done = Mutex(false)
         let resume: @Sendable (Result<Void, Error>) -> Void = { result in
@@ -567,16 +593,19 @@ func withTimeout(seconds: TimeInterval, message: String, operation: @escaping ()
             }
             if first { continuation.resume(with: result) }
         }
+        let timer = DispatchWorkItem {
+            resume(.failure(RecordingError(message)))
+        }
         Task {
             do {
                 try await operation()
+                timer.cancel()
                 resume(.success(()))
             } catch {
+                timer.cancel()
                 resume(.failure(error))
             }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
-            resume(.failure(RecordingError(message)))
-        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds, execute: timer)
     }
 }

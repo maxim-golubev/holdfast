@@ -21,11 +21,9 @@ struct HoldfastApp: App {
     
     var body: some Scene {
         DocumentGroup(newDocument: QmaPackage()) { file in
-            if let fileURL = file.fileURL {
-                QmaPlayerView(document: file.$document, fileURL: fileURL)
-                    .frame(minWidth: 400, minHeight: 100, maxHeight: 100)
-                    .focusable(false)
-            }
+            QmaPlayerView(document: file.$document, fileURL: file.fileURL)
+                .frame(minWidth: 400, minHeight: 100, maxHeight: 100)
+                .focusable(false)
         }
         .windowResizability(.contentSize)
         .commands {
@@ -63,8 +61,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// The monitors that drive the mouse highlight and the magnifier of a recording
     private var recordingMouseMonitor: Any?
     private var recordingMouseMonitorLocal: Any?
-    /// The area selector's, which shows it again on the display the pointer moves to. One at most.
+    /// The area selector's monitors, which show it again on the display the pointer moves to. One pair at most.
     private var areaSelectorMonitor: Any?
+    private var areaSelectorMonitorLocal: Any?
+    /// True when another copy of Holdfast was already running at launch so this copy skips startup and quits
+    private var isDuplicateInstance = false
     private var tracksMouseForRecording = false
     private var mousePointerHost: NSHostingView<MousePointerView>?
     private var screenMagnifierHost: NSHostingView<ScreenMagnifier>?
@@ -170,10 +171,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         if !magnifier { screenMagnifier.orderOut(nil) }
     }
     
-    /// Removes the area selector's monitor, and the mouse highlight
+    /// Removes the area selector's monitors, and the mouse highlight
     func stopAreaSelectorMonitor() {
         mousePointer.orderOut(nil)
         if let monitor = areaSelectorMonitor { NSEvent.removeMonitor(monitor); areaSelectorMonitor = nil }
+        if let monitor = areaSelectorMonitorLocal { NSEvent.removeMonitor(monitor); areaSelectorMonitorLocal = nil }
     }
 
     /// Shows the area selector on the display with the pointer, and again on each display the pointer moves to,
@@ -186,13 +188,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             return
         }
         var currentDisplay = ScreenContent.getSCDisplayWithMouse()
-        areaSelectorMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .rightMouseDown, .leftMouseDown, .otherMouseDown]) { [self] _ in
-            let display = ScreenContent.getSCDisplayWithMouse()
-            guard display != currentDisplay else { return }
+        let moveSelector: () -> Void = { [weak self] in
+            guard let self else { return }
+            guard let display = ScreenContent.getSCDisplayWithMouse(), display != currentDisplay else { return }
             currentDisplay = display
             // Only the selector's own windows: a recording's frame, Settings or a trimmer stay
             for w in NSApp.windows(.areaSelector, .areaPanel) { w.close() }
-            showAreaSelector(size: AppDelegate.firstAreaSize)
+            self.showAreaSelector(size: AppDelegate.firstAreaSize, display: display)
+        }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .rightMouseDown, .leftMouseDown, .otherMouseDown]
+        areaSelectorMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { _ in moveSelector() }
+        areaSelectorMonitorLocal = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+            moveSelector()
+            return event
         }
     }
 
@@ -215,17 +223,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
     
     func applicationWillTerminate(_ aNotification: Notification) {
+        guard !isDuplicateInstance else { return }
         // applicationShouldTerminate has waited for the recording, so there is nothing left to do here. Should the
         // app ever be terminated past it, the recording is stopped the same way and given a moment to be saved:
         // the run loop is run, not blocked, because saving continues on the main thread. That works only outside a
         // main-queue block, which is why every terminate of the app's own runs as a run loop block.
-        // The log is written in the background: its last lines (where the recording was saved) must reach the file.
-        // A process tap left by a recording that could not be stopped in time is torn down first; being private to
-        // the process, it would go with it anyway. A raw microphone is public and would stay: this process's own go.
+        // A raw microphone is public and would stay after exit, so this process's own are removed and the log is
+        // flushed before stopping private taps (even if a tap teardown hangs); the log is flushed again after.
         defer {
-            SystemAudioSource.stopAll()
             let removed = RawMic.removeOwn()
             if removed > 0 { RecLog.write("Microphone: removed \(removed) raw microphone(s) whose recording did not stop in time") }
+            RecLog.flush()
+            SystemAudioSource.stopAll()
             RecLog.flush()
         }
         let needsWait: () -> Bool = {
@@ -242,6 +251,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             if url.pathExtension.lowercased() == RecordingFileStore.packageEnding {
+                NSApp.activate()
                 NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
                     if let error {
                         UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "%@ could not be opened: %@", url.lastPathComponent, error.localizedDescription))
@@ -258,6 +268,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     }
     
     func applicationWillFinishLaunching(_ notification: Notification) {
+        let process = NSWorkspace.shared.runningApplications.filter({ $0.bundleIdentifier == Bundle.main.bundleIdentifier })
+        if process.count > 1 {
+            isDuplicateInstance = true
+            UserNotice.onMainRunLoop {
+                _ = createAlert(title: "Holdfast Is Already Running", message: "Another copy of Holdfast is already open. This copy quits.", button1: "Quit").runInFront()
+                NSApp.terminate(nil)
+            }
+            return
+        }
         // The default action would end the process at once, leaving a recording unclosed and unmixed. Terminate
         // runs as a run loop block: called inside a main-queue block, its wait for the reply would hold up the main
         // queue, and with it the stop it waits for.
@@ -271,19 +290,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Before anything reads the Dock and menu bar settings
         AppSettings.migrate()
         ScreenContent.updateAvailableContentSync()
-        
-        let process = NSWorkspace.shared.runningApplications.filter({ $0.bundleIdentifier == Bundle.main.bundleIdentifier })
-        if process.count > 1 {
-            UserNotice.onMainRunLoop {
-                _ = createAlert(title: "Holdfast Is Already Running", message: "Another copy of Holdfast is already open. This copy quits.", button1: "Quit").runInFront()
-                NSApp.terminate(nil)
-            }
-        } else {
-            // Raw microphones are public devices that Core Audio keeps until they are removed: those a crash or a
-            // kill left. Not while another copy runs, whose recording may be capturing through one.
-            let removed = RawMic.removeLeftovers()
-            if removed > 0 { RecLog.write("Microphone: removed \(removed) raw microphone(s) left by an earlier run") }
-        }
+        // Raw microphones are public devices that Core Audio keeps until they are removed: those a crash or a
+        // kill left. Safe here because no other copy of Holdfast is running.
+        let removed = RawMic.removeLeftovers()
+        if removed > 0 { RecLog.write("Microphone: removed \(removed) raw microphone(s) left by an earlier run") }
         
         // Whether the Mac encodes HEVC in hardware is asked once, here, not when the first recording starts
         _ = Encoder.preferred
@@ -340,13 +350,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         KeyboardShortcuts.onKeyDown(for: .startWithAudio) { [self] in
             startWithFreshContent { recorder in
                 closeAllWindow()
-                recorder.start(type: .systemaudio, display: ScreenContent.getSCDisplayWithMouse(), windows: nil, applications: nil, fastStart: true)
+                recorder.start(type: .systemaudio, display: ScreenContent.getSCDisplayWithMouse() ?? ScreenContent.availableContent?.displays.first, windows: nil, applications: nil, fastStart: true)
             }
         }
         KeyboardShortcuts.onKeyDown(for: .startWithScreen) { [self] in
             startWithFreshContent { recorder in
                 closeAllWindow()
-                recorder.start(type: .screen, display: ScreenContent.getSCDisplayWithMouse(), windows: nil, applications: nil, fastStart: true)
+                recorder.start(type: .screen, display: ScreenContent.getSCDisplayWithMouse() ?? ScreenContent.availableContent?.displays.first, windows: nil, applications: nil, fastStart: true)
             }
         }
         KeyboardShortcuts.onKeyDown(for: .startWithArea) { [self] in
@@ -363,13 +373,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                     UserNotice.showAlertLater(title: "Failed to Record", message: "No window of the frontmost application was found.")
                     return
                 }
-                recorder.start(type: .window, display: ScreenContent.getSCDisplayWithMouse(), windows: [scWindow], applications: nil, fastStart: true)
+                recorder.start(type: .window, display: ScreenContent.getSCDisplayWithMouse() ?? ScreenContent.availableContent?.displays.first, windows: [scWindow], applications: nil, fastStart: true)
             }
         }
         withRecorder { _ in StatusItemController.shared.install() }
     }
     
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        guard !isDuplicateInstance else { return }
         closeAllWindow()
         ScreenSharingPrivacy.start()
         // In the save folder and in every folder recorded to before that may still hold an interrupted recording.
@@ -396,12 +407,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func startWithFreshContent(_ start: @escaping @MainActor (RecorderController) -> Void) {
         guard withRecorder({ $0.canStart() }) else { return }
         ScreenContent.updateAvailableContent {
-            DispatchQueue.main.async {
-                withRecorder { recorder in
-                    guard recorder.canStart() else { return }
-                    start(recorder)
-                }
-            }
+            let recorder = RecorderController.shared
+            guard recorder.canStart() else { return }
+            start(recorder)
         }
     }
 
@@ -409,7 +417,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     /// or a countdown runs (the panel would stay up through the recording it starts), whatever other windows are open.
     func openMainPanel() {
         guard withRecorder({ !$0.hasStream }), !countdownPanel.isVisible else { return }
-        if !NSApp.windows(.mainPanel).contains(where: { $0.isVisible }) { showMainPanel() }
+        if let panel = NSApp.windows(.mainPanel).first(where: { $0.isVisible }) {
+            panel.makeKeyAndOrderFront(self)
+        } else {
+            showMainPanel()
+        }
         NSApp.activate()
     }
 
@@ -445,6 +457,7 @@ func closeAreaOverlay() {
 func closeAllWindow() {
     WindowHighlighter.shared.cancel()
     AppDelegate.shared.stopAreaSelectorMonitor()
+    ScreenshotWindow.stopKeyMonitor()
     _ = AppDelegate.shared.cancelCountdown()
     for w in NSApp.windows(.mainPanel, .screenSelector, .appSelector, .windowSelector, .areaSelector, .areaPanel, .areaOverlay, .screenCover, .countdownPanel) {
         w.close()
@@ -467,25 +480,6 @@ func createAlert(level: NSAlert.Style = .warning, title: String, message: String
     if button2 != "" { alert.addButton(withTitle: button2) }
     alert.alertStyle = level
     return alert
-}
-
-func showAlertSyncOnMainThread(level: NSAlert.Style = .warning, title: String, message: String, button1: String, button2: String = "") -> NSApplication.ModalResponse {
-    // Waiting for the main queue on the main thread would never return
-    if Thread.isMainThread {
-        return createAlert(level: level, title: title, message: message, button1: button1, button2: button2).runInFront()
-    }
-    var response: NSApplication.ModalResponse = .abort
-    let semaphore = DispatchSemaphore(value: 0)
-    
-    // A run loop block: an alert inside a main queue block would hold up everything queued behind it while it is open
-    UserNotice.onMainRunLoop {
-        let alert = createAlert(level: level, title: title, message: message, button1: button1, button2: button2)
-        response = alert.runInFront()
-        semaphore.signal()
-    }
-    
-    semaphore.wait()
-    return response
 }
 
 extension NSAlert {

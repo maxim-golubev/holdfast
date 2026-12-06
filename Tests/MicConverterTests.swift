@@ -675,4 +675,216 @@ func micConverterTests() async {
         expect(afterStall.dropFirst(dropped).allSatisfy { $0 }, "remaining live speech is recorded")
         expect(stalled.track.contiguous, "contiguous after long stall recovery")
     }
+
+    await test("MicConverter: shift take-back is deferred until append succeeds, and writeSilence before failure keeps aligning") {
+        // Part 1: shift reduction must not commit when append fails
+        let mic = try Mic()
+        mic.knowsArrival = false
+        try mic.deliver(1)
+        mic.wait(4)
+        mic.converter.fill(upTo: mic.present, atLeast: 24000) { mic.track.append($0) }
+        mic.lag = 3_000_000_000
+        try mic.deliver(1.5)
+        expectEqual(mic.converter.shifts, 1, "positive shift established")
+        let endBeforeTakeBack = try require(mic.track.end, "track end before take-back")
+
+        // Timestamps jump forward (lag drops to 0), triggering shift take-back, while writer rejects the buffer
+        mic.lag = 0
+        let aheadPTS = mic.present
+        let aheadBuf = try audioBuffer(rate: 24000, frames: 480, at: aheadPTS)
+        expect(!mic.converter.convert(aheadBuf, at: aheadPTS) { _ in false }, "append fails")
+        expectEqual(mic.track.end, endBeforeTakeBack, "track did not move on failed append")
+
+        // Suppose the microphone immediately reverts to lagged timestamps: because shift was NOT reduced on the failed
+        // append, lagged buffers must still be accepted instead of dropped as 3 s behind!
+        mic.lag = 3_000_000_000
+        let stillLaggedPTS = mic.stamp(mic.now - mic.lag)
+        let stillLaggedBuf = try audioBuffer(rate: 24000, frames: 480, at: stillLaggedPTS)
+        expect(mic.converter.convert(stillLaggedBuf, at: stillLaggedPTS) { mic.track.append($0) },
+               "shift was preserved across failed take-back append so lagged buffer is still written")
+        expect(mic.track.contiguous, "track stays contiguous")
+
+        // Part 2: writeSilence succeeds, then subsequent append(buffer) fails -> aligning stays true for next buffer
+        let alignMic = try Mic()
+        try alignMic.deliver(1)
+        alignMic.wait(0.5)
+        let gapPTS = alignMic.present
+        let gapBuf = try audioBuffer(rate: 24000, frames: 480, at: gapPTS)
+        var appendCalls = 0
+        let written = alignMic.converter.convert(gapBuf, at: gapPTS) { buf in
+            appendCalls += 1
+            // Accept silence chunk(s), reject the converted audio buffer (the last call)
+            if MovieWriter.peak(of: buf) == 0 {
+                return alignMic.track.append(buf)
+            }
+            return false
+        }
+        expect(!written, "converted audio buffer failed to append")
+        expect(appendCalls >= 2, "silence succeeded before audio append failed")
+        let silenceEnd = try require(alignMic.track.end, "end after silence")
+        expectEqual(silenceEnd, CMTimeConvertScale(gapPTS, timescale: 48000, method: .default), "silence reached gapPTS")
+
+        // Next buffer arrives 40 ms later (within 0.1 s tolerance): because aligning stayed true, it must sit at its
+        // exact PTS (padded with 40 ms of silence) rather than placed 40 ms early at silenceEnd.
+        alignMic.wait(0.04)
+        let nextPTS = CMTimeConvertScale(alignMic.present, timescale: 48000, method: .default)
+        let nextBuf = try audioBuffer(rate: 24000, frames: 480, at: nextPTS)
+        expect(alignMic.converter.convert(nextBuf, at: nextPTS) { alignMic.track.append($0) }, "next buffer written")
+        expectEqual(alignMic.track.pieces.last?.pts, nextPTS, "next buffer aligned to the exact sample after silence+failure")
+        expect(alignMic.track.contiguous, "contiguous")
+    }
+
+    await test("MicSwitchState: default non-BT start does not trigger redundant update, and unavailableAnnounced suppresses duplicate notice") {
+        // Default non-BT start (captureDeviceID == nil) -> no switch
+        var state = MicSwitchState(selection: "default", activeDeviceID: "builtin", currentCaptureDeviceID: nil)
+        state.resetRetries()
+        let builtIn = MicSwitchState.DeviceSnapshot(id: "builtin", name: "MacBook Pro Mic", inAVCapture: true, hasSuppression: false)
+        let eval = state.evaluate(selectedIsPresent: false, wanted: builtIn, announce: true)
+        expectEqual(eval.action, .none, "default non-BT start needs no SCStream.updateConfiguration")
+        expectEqual(eval.discardPendingRawUID, nil, "no pending raw")
+
+        // Missing chosen mic already announced at start (RecordingStart sets unavailableAnnounced = true)
+        var missingNonBT = MicSwitchState(selection: "usb-missing", activeDeviceID: "builtin", currentCaptureDeviceID: nil, unavailableAnnounced: true)
+        missingNonBT.resetRetries()
+        expectEqual(missingNonBT.evaluate(selectedIsPresent: false, wanted: builtIn, announce: true).action, .none,
+                    "missing chosen mic with non-BT default needs no redundant update at t=0")
+
+        // Missing chosen mic with AirPods default already announced at start -> creates RawMic, no duplicate notification
+        var missingBT = MicSwitchState(selection: "usb-missing", activeDeviceID: "airpods", currentCaptureDeviceID: nil, unavailableAnnounced: true)
+        missingBT.resetRetries()
+        let airPods = MicSwitchState.DeviceSnapshot(id: "airpods", name: "AirPods Pro", inAVCapture: true, hasSuppression: true)
+        let btEval = missingBT.evaluate(selectedIsPresent: false, wanted: airPods, announce: true)
+        guard case .apply(let plan) = btEval.action else { return expect(false, "AirPods default needs RawMic") }
+        expect(plan.useRawMic, "requests RawMic for AirPods")
+        expect(!plan.notifyUnavailable, "does not double-announce Microphone Unavailable")
+    }
+
+    await test("MicSwitchState: BT RawMic settle retry reuses the same aggregate UID, and falls back to direct mic even when retriesLeft == 0") {
+        var state = MicSwitchState(selection: "default", activeDeviceID: "builtin", currentCaptureDeviceID: nil)
+        // Deliberately leave retriesLeft == 0 to prove settle retry and direct fallback are guaranteed
+        expectEqual(state.retriesLeft, 0, "starts with zero general retries")
+        let airPods = MicSwitchState.DeviceSnapshot(id: "airpods", name: "AirPods Pro", inAVCapture: true, hasSuppression: true)
+
+        // Attempt 1: create raw-1
+        guard case .apply(let plan1) = state.evaluate(selectedIsPresent: false, wanted: airPods, announce: true).action else {
+            return expect(false, "expected initial RawMic switch")
+        }
+        expect(plan1.useRawMic && plan1.reuseRawUID == nil, "attempt 1 mints new RawMic")
+        state.beginApply(plan: plan1, rawUID: "raw-1")
+
+        // Attempt 1 fails (replayd hasn't discovered raw-1 yet): MUST keep raw-1 alive and schedule settle retry
+        let fail1 = state.completeApply(succeeded: false)
+        expectEqual(fail1, .failed(destroyRawUID: nil, logSettleRetry: true, followUpDelay: MicSwitchState.settleRetryDelay, followUpAnnounce: false),
+                    "attempt 1 failure keeps raw-1 alive for settle retry even with retriesLeft == 0")
+        expectEqual(state.pendingRaw, MicSwitchState.PendingRaw(sourceID: "airpods", rawUID: "raw-1", retried: true), "raw-1 held for retry")
+        expectEqual(state.activeDeviceID, "builtin", "active device unchanged on failure")
+        expectEqual(state.activeRawUID, nil, "active raw unchanged on failure")
+
+        // Attempt 2: MUST reuse raw-1 (same UID!)
+        guard case .apply(let plan2) = state.evaluate(selectedIsPresent: false, wanted: airPods, announce: false).action else {
+            return expect(false, "expected settle retry")
+        }
+        expectEqual(plan2.reuseRawUID, "raw-1", "attempt 2 reuses the exact same RawMic UID")
+        state.beginApply(plan: plan2, rawUID: "raw-1")
+
+        // Attempt 2 also fails: NOW destroy raw-1, blacklist airpods, and guarantee fallback even with retriesLeft == 0
+        let fail2 = state.completeApply(succeeded: false)
+        expectEqual(fail2, .failed(destroyRawUID: "raw-1", logSettleRetry: false, followUpDelay: MicSwitchState.directFallbackDelay, followUpAnnounce: false),
+                    "attempt 2 failure destroys raw-1 and schedules guaranteed direct fallback")
+        expect(state.failedRawUIDs.contains("airpods"), "airpods blacklisted after retry failure")
+        expectEqual(state.pendingRaw, nil, "pendingRaw cleared")
+
+        // Fallback switch: captures direct airpods without RawMic
+        guard case .apply(let plan3) = state.evaluate(selectedIsPresent: false, wanted: airPods, announce: false).action else {
+            return expect(false, "expected fallback to direct airpods")
+        }
+        expect(!plan3.useRawMic, "fallback uses direct mic")
+        expectEqual(plan3.directCaptureDeviceID, "airpods", "binds direct airpods UID")
+        state.beginApply(plan: plan3, rawUID: nil)
+        let ok = state.completeApply(succeeded: true)
+        expectEqual(ok, .succeeded(removePreviousRaw: false, startWatchdog: false, stopWatchdog: false, followUpDelay: nil, followUpAnnounce: false),
+                    "fallback succeeded")
+        expectEqual(state.activeDeviceID, "airpods", "now capturing direct airpods")
+
+        // Disconnecting airpods clears blacklist so reconnecting tries RawMic again
+        expectEqual(state.pruneDisconnected(connectedUIDs: ["builtin"]), nil, "no pending raw to discard")
+        expect(!state.failedRawUIDs.contains("airpods"), "disconnecting clears blacklist")
+    }
+
+    await test("MicSwitchState: rollback keeps previous RawMic active for watchdog, and back-to-back sessions have zero bleed") {
+        // Session 1: establish active RawMic raw-1 on airpods
+        var session1 = MicSwitchState(selection: "default", activeDeviceID: "airpods", currentCaptureDeviceID: nil)
+        session1.resetRetries()
+        let airPods = MicSwitchState.DeviceSnapshot(id: "airpods", name: "AirPods Pro", inAVCapture: true, hasSuppression: true)
+        guard case .apply(let startPlan) = session1.evaluate(selectedIsPresent: false, wanted: airPods, announce: true).action else {
+            return expect(false, "expected RawMic start")
+        }
+        session1.beginApply(plan: startPlan, rawUID: "raw-1")
+        let started = session1.completeApply(succeeded: true)
+        expectEqual(started, .succeeded(removePreviousRaw: false, startWatchdog: true, stopWatchdog: false, followUpDelay: nil, followUpAnnounce: false), "watchdog started for raw-1")
+        expectEqual(session1.activeRawUID, "raw-1", "raw-1 active")
+
+        // Try switching to USB mic: while in-flight and after failure, raw-1 MUST stay active so its watchdog never dies
+        let usb = MicSwitchState.DeviceSnapshot(id: "usb", name: "USB Mic", inAVCapture: true, hasSuppression: false)
+        guard case .apply(let usbPlan) = session1.evaluate(selectedIsPresent: false, wanted: usb, announce: true).action else {
+            return expect(false, "expected switch to usb")
+        }
+        session1.beginApply(plan: usbPlan, rawUID: nil)
+        expectEqual(session1.activeRawUID, "raw-1", "activeRawUID stays raw-1 while switch is in flight")
+        expectEqual(session1.activeDeviceID, "airpods", "activeDeviceID stays airpods while switch is in flight")
+        _ = session1.completeApply(succeeded: false)
+        expectEqual(session1.activeRawUID, "raw-1", "activeRawUID stays raw-1 on rollback so watchdog stays alive")
+        expectEqual(session1.currentCaptureDeviceID, "raw-1", "capture device ID rolls back to raw-1")
+
+        // Leave session 1 mid-flight with a blacklisted device, then start session 2
+        session1.watchdogGaveUp(for: "airpods")
+        guard case .apply(let giveUpPlan) = session1.evaluate(selectedIsPresent: false, wanted: airPods, announce: false).action else {
+            return expect(false, "expected direct switch after watchdog give-up")
+        }
+        session1.beginApply(plan: giveUpPlan, rawUID: nil)
+        expect(session1.inFlight, "session 1 left in flight when recording stops")
+
+        // Session 2: completely independent instance, zero bleed from session 1
+        var session2 = MicSwitchState(selection: "default", activeDeviceID: "airpods", currentCaptureDeviceID: nil)
+        session2.resetRetries()
+        expect(!session2.inFlight, "session 2 is not blocked by session 1 inFlight")
+        expect(session2.failedRawUIDs.isEmpty, "session 2 does not inherit session 1 blacklist")
+        guard case .apply(let s2Plan) = session2.evaluate(selectedIsPresent: false, wanted: airPods, announce: true).action else {
+            return expect(false, "session 2 immediately tries RawMic for airpods")
+        }
+        expect(s2Plan.useRawMic && s2Plan.reuseRawUID == nil, "session 2 mints its own RawMic cleanly")
+    }
+
+    await test("MicSwitchState: pendingRaw is discarded when wanted is nil or wantRaw turns false") {
+        let airPodsRaw = MicSwitchState.DeviceSnapshot(id: "airpods", name: "AirPods Pro", inAVCapture: true, hasSuppression: true)
+
+        // Case 1: wanted becomes nil while pendingRaw is waiting for settle retry
+        var nilCase = MicSwitchState(selection: "default", activeDeviceID: "builtin", currentCaptureDeviceID: nil)
+        guard case .apply(let plan1) = nilCase.evaluate(selectedIsPresent: false, wanted: airPodsRaw, announce: true).action else {
+            return expect(false, "expected initial RawMic plan")
+        }
+        nilCase.beginApply(plan: plan1, rawUID: "raw-nil")
+        _ = nilCase.completeApply(succeeded: false)
+        expectEqual(nilCase.pendingRaw?.rawUID, "raw-nil", "pendingRaw held after first failure")
+
+        let nilEval = nilCase.evaluate(selectedIsPresent: false, wanted: nil, announce: true)
+        expectEqual(nilEval.action, .none, "no switch when wanted is nil")
+        expectEqual(nilEval.discardPendingRawUID, "raw-nil", "pendingRaw UID returned for cleanup when wanted is nil")
+        expectEqual(nilCase.pendingRaw, nil, "pendingRaw cleared when wanted is nil")
+
+        // Case 2: same sourceID still wanted, but suppression disappears transiently (wantRaw turns false)
+        var noRawCase = MicSwitchState(selection: "default", activeDeviceID: "airpods", currentCaptureDeviceID: nil)
+        guard case .apply(let plan2) = noRawCase.evaluate(selectedIsPresent: false, wanted: airPodsRaw, announce: true).action else {
+            return expect(false, "expected initial RawMic plan for same source")
+        }
+        noRawCase.beginApply(plan: plan2, rawUID: "raw-profile")
+        _ = noRawCase.completeApply(succeeded: false)
+        expectEqual(noRawCase.pendingRaw?.rawUID, "raw-profile", "pendingRaw held before BT profile change")
+
+        let airPodsNoSuppression = MicSwitchState.DeviceSnapshot(id: "airpods", name: "AirPods Pro", inAVCapture: true, hasSuppression: false)
+        let profileEval = noRawCase.evaluate(selectedIsPresent: false, wanted: airPodsNoSuppression, announce: false)
+        expectEqual(profileEval.action, .none, "already capturing direct airpods via system default")
+        expectEqual(profileEval.discardPendingRawUID, "raw-profile", "pendingRaw UID returned for cleanup when wantRaw turns false")
+        expectEqual(noRawCase.pendingRaw, nil, "pendingRaw cleared when wantRaw turns false")
+    }
 }

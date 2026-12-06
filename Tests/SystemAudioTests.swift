@@ -36,7 +36,7 @@ final class FakeTapHardware: TapHardware {
     private(set) var aggregateTap: String?
     private(set) var watchers = [() -> Void]()
     private(set) var watchedObjects = [AudioObjectID]()
-    private var watcherQueues = [DispatchQueue?]()
+    private(set) var watcherQueues = [DispatchQueue]()
     /// The audio process objects of the process that plays calls, and what the call taps were made of
     var callObjects = [AudioObjectID]()
     private(set) var tappedProcesses = [[AudioObjectID]]()
@@ -61,11 +61,7 @@ final class FakeTapHardware: TapHardware {
     /// The list of audio process objects changed: its listeners hear of it on their queues, as Core Audio's do
     func notifyProcessList() {
         for (index, object) in watchedObjects.enumerated() where object == CoreAudioTapHardware.system {
-            if let queue = watcherQueues[index] {
-                queue.async(execute: watchers[index])
-            } else {
-                watchers[index]()
-            }
+            watcherQueues[index].async(execute: watchers[index])
         }
     }
 
@@ -123,7 +119,7 @@ final class FakeTapHardware: TapHardware {
     func destroyIOProc(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) -> OSStatus { journal.note("destroyIOProc"); return noErr }
     func destroyAggregateDevice(_ device: AudioObjectID) -> OSStatus { journal.note("destroyAggregate"); return noErr }
     func destroyTap(_ tap: AudioObjectID) -> OSStatus { journal.note("destroyTap"); return noErr }
-    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue?, _ changed: @escaping () -> Void) -> TapListener? {
+    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue, _ changed: @escaping () -> Void) -> TapListener? {
         journal.note("watch")
         watchers.append(changed)
         watchedObjects.append(object)
@@ -1104,5 +1100,86 @@ func systemAudioTests() async {
         expect(RecLog.lines.dropFirst(lines).contains { $0.hasPrefix("Call audio tap:") }, "call tap uses Call audio tap prefix: \(RecLog.lines.dropFirst(lines))")
         expect(!RecLog.lines.dropFirst(lines).contains { $0.hasPrefix("System audio tap:") }, "no System audio tap prefix on call tap")
         tap.stop()
+    }
+
+    await test("system audio tap: listeners dispatch on the passed queue and stop closes gate against stale callbacks") {
+        let hardware = FakeTapHardware(Journal(), format: tapFormat(rate: 48000, interleaved: true))
+        hardware.deviceRate = 48000
+        let control = DispatchQueue(label: "HoldfastTests.tapControl")
+        var changes = 0
+        var delivered = 0
+        let tap = try SystemAudioTap(hardware: hardware, clock: .builtInOutput, queue: control,
+                                     deliver: { _ in delivered += 1 }, outputChanged: { changes += 1 })
+        expectEqual(hardware.watcherQueues.count, 2, "aggregate and clock listeners installed")
+        expect(hardware.watcherQueues.allSatisfy { $0 === control }, "all listeners use control queue, never nil")
+        tap.stop()
+        // Any listener callback already queued before stop() must see gate closed and not trigger outputChanged
+        hardware.alive = false
+        hardware.notifyWatchers()
+        expectEqual(changes, 0, "stale queued listener callback after stop does not fire outputChanged")
+        var asbd = tapFormat(rate: 48000, interleaved: true)
+        let pcm = try require(AVAudioPCMBuffer(pcmFormat: try require(AVAudioFormat(streamDescription: &asbd), "format"), frameCapacity: 64), "pcm")
+        pcm.frameLength = 64
+        hardware.runIO(pcm.audioBufferList, host: hostTicks())
+        expectEqual(delivered, 0, "gate closed by stop blocks further IOProc delivery")
+    }
+
+    await test("system audio converter: isDelivered and isInterleaved48kStereoFloat reject big-endian and wrong mBytesPerFrame") {
+        var nonInterleaved = tapFormat(rate: 48000, channels: 2, interleaved: false)
+        expect(SystemAudioConverter.isDelivered(as: nonInterleaved), "valid non-interleaved")
+        nonInterleaved.mFormatFlags |= kAudioFormatFlagIsBigEndian
+        expect(!SystemAudioConverter.isDelivered(as: nonInterleaved), "big-endian rejected by isDelivered")
+        nonInterleaved = tapFormat(rate: 48000, channels: 2, interleaved: false)
+        nonInterleaved.mBytesPerFrame = 8
+        expect(!SystemAudioConverter.isDelivered(as: nonInterleaved), "wrong mBytesPerFrame rejected by isDelivered")
+
+        var interleaved = tapFormat(rate: 48000, channels: 2, interleaved: true)
+        expect(SystemAudioConverter.isInterleaved48kStereoFloat(interleaved), "valid interleaved")
+        interleaved.mFormatFlags |= kAudioFormatFlagIsBigEndian
+        expect(!SystemAudioConverter.isInterleaved48kStereoFloat(interleaved), "big-endian rejected by isInterleaved48kStereoFloat")
+        interleaved = tapFormat(rate: 48000, channels: 2, interleaved: true)
+        interleaved.mBytesPerFrame = 4
+        expect(!SystemAudioConverter.isInterleaved48kStereoFloat(interleaved), "wrong mBytesPerFrame rejected by isInterleaved48kStereoFloat")
+    }
+
+    await test("system audio source: rebuildDeaf(generation:) ignores stale generation and rebuilds active generation") {
+        let fakes = FakeTapFactory()
+        let queue = DispatchQueue(label: "HoldfastTests.deafGen")
+        let source = SystemAudioSource(factory: fakes.factory, sampleQueue: queue, stallSeconds: 60, checkInterval: 0.05, waitScale: 0.02) { _ in }
+        try source.start()
+        expectEqual(source.currentGeneration, 1, "initial tap is generation 1")
+        let first = try require(fakes.taps.first, "first tap")
+        // Replace tap 1 with healthy tap 2
+        first.outputChanged()
+        expect(await waitUntil { fakes.taps.count == 2 && source.currentGeneration == 2 }, "rebuilt to generation 2")
+        // A stale deaf-rebuild request captured while tap 1 was running MUST NOT kill tap 2
+        source.rebuildDeaf(generation: 1)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        expectEqual(fakes.taps.count, 2, "stale generation 1 rebuild ignored; healthy generation 2 tap untouched")
+        expectEqual(source.currentGeneration, 2, "still on generation 2")
+        // A matching generation 2 deaf-rebuild request DOES rebuild to generation 3
+        source.rebuildDeaf(generation: 2)
+        expect(await waitUntil { fakes.taps.count == 3 && source.currentGeneration == 3 }, "matching generation 2 rebuilt to generation 3")
+        source.stopNow()
+    }
+
+    await test("system audio source: stopAll returns within timeout even if a tap control queue is hung") {
+        let fakes = FakeTapFactory()
+        let queue = DispatchQueue(label: "HoldfastTests.hungStopAll")
+        let source = SystemAudioSource(factory: fakes.factory, sampleQueue: queue, stallSeconds: 60) { _ in }
+        try source.start()
+        let blocker = DispatchSemaphore(value: 0)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            source.control.async {
+                continuation.resume()
+                blocker.wait()
+            }
+        }
+        let started = Date()
+        SystemAudioSource.stopAll(timeout: 0.15)
+        let elapsed = Date().timeIntervalSince(started)
+        blocker.signal()
+        expect(elapsed < 0.8, "stopAll returned bounded instead of hanging forever: \(elapsed) s")
+        source.stopNow()
     }
 }

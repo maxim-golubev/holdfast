@@ -450,7 +450,7 @@ func callAudioTests() async {
         expect(RecLog.lines.contains { $0.hasPrefix("Call audio in the mix: 3.0 s from the call tap in 1 stretch") }, "the log, what was taken: \(RecLog.lines)")
         // What the tap would have held had it lived: the voice where its track has it
         let whole = reference(16) { value(voice, $0 - tapDelay) }
-        let mix = try monoTrack(mixURL, track: 0), callTrack = try monoTrack(run.recording.rawURL, track: 2), tapTrack = try monoTrack(run.recording.rawURL, track: 0)
+        let mix = try await monoTrack(mixURL, track: 0), callTrack = try await monoTrack(run.recording.rawURL, track: 2), tapTrack = try await monoTrack(run.recording.rawURL, track: 0)
         expect(clicks(in: tapTrack, from: 9, to: 10).isEmpty, "the tap's track has nothing in its outage")
         expectEqual(clicks(in: callTrack, from: 9, to: 10).count, 1, "the call tap's track has the voice there")
         for (name, time) in [("where the tap died", 8.0), ("where it came back", 11.0), ("inside the outage", 9.5), ("far from it", 4.0)] {
@@ -481,7 +481,7 @@ func callAudioTests() async {
             expectEqual(plan.segments.map(\.source), [.tap, .backup, .tap], "\(name): the tap, the backup, the tap")
             expect(plan.callStretches.isEmpty && plan.callAlignment == nil, "\(name): nothing is taken from the call tap's track: \(plan.callStretches)")
             expect(!RecLog.lines.contains { $0.hasPrefix("Call audio") }, "\(name): and nothing is said of it: \(RecLog.lines)")
-            let backup = try monoTrack(run.recording.rawURL, track: 1), mix = try monoTrack(mixURL, track: 0)
+            let backup = try await monoTrack(run.recording.rawURL, track: 1), mix = try await monoTrack(mixURL, track: 0)
             for time in [8 - delay, 11 - delay, 9.5, 4.0] {
                 let inMix = clicks(in: mix, from: time - 0.3, to: time + 0.3)
                 expectEqual(inMix.count, 1, "\(name): the click at \(time) s is in the mix once: \(inMix)")
@@ -505,7 +505,7 @@ func callAudioTests() async {
         // On the mix's timeline, which is the backup's: both sounds where they were played
         let both = reference(16) { value(music, $0) + value(voice, $0) }
         let onlyMusic = reference(16) { value(music, $0) }, onlyVoice = reference(16) { value(voice, $0) }
-        let mix = try monoTrack(mixURL, track: 0)
+        let mix = try await monoTrack(mixURL, track: 0)
         func level(_ audio: [Float], _ start: Double, _ end: Double) -> Double {
             let range = Int(start * 48000)..<Int(end * 48000)
             return (range.reduce(0.0) { $0 + Double(audio[$1]) * Double(audio[$1]) } / Double(range.count)).squareRoot()
@@ -628,7 +628,7 @@ func callAudioTests() async {
         expectClose(callSpans.spans.first?.start ?? 0, 1, within: 0.001, "the call tap from 1 s: \(callSpans.spans)")
         let merged = tapURL.deletingLastPathComponent().appendingPathComponent("merged.m4a")
         try RecordingMixer.mergeSystemAudio(tap: tapURL, backup: backupURL, call: callURL, spans: spans, to: merged, settings: run.recording.audioSettings)
-        let strengths = try toneStrengths(merged, track: nil, frequencies: [440, 2000])
+        let strengths = try await toneStrengths(merged, track: nil, frequencies: [440, 2000])
         let tapTone = strengths[0], callTone = strengths[1]
         expect(tapTone[110..<190].allSatisfy { $0 > 0.05 } && tapTone[310..<480].allSatisfy { $0 > 0.05 }, "the tap's audio where it was alive")
         expect(callTone[110..<190].allSatisfy { $0 < 0.01 } && callTone[310..<480].allSatisfy { $0 < 0.01 }, "and nothing of the call tap's there: the tap has the call")
@@ -638,7 +638,7 @@ func callAudioTests() async {
         // A call tap's file that is not there changes nothing
         let plain = tapURL.deletingLastPathComponent().appendingPathComponent("merged plain.m4a")
         try RecordingMixer.mergeSystemAudio(tap: tapURL, backup: backupURL, call: tapURL.deletingLastPathComponent().appendingPathComponent("missing.m4a"), spans: spans, to: plain, settings: run.recording.audioSettings)
-        expect(try toneStrengths(plain, track: nil, frequencies: [2000])[0][210..<290].allSatisfy { $0 < 0.01 }, "without it the outage is the backup's silence")
+        expect(try await toneStrengths(plain, track: nil, frequencies: [2000])[0][210..<290].allSatisfy { $0 < 0.01 }, "without it the outage is the backup's silence")
         // The merged file takes the tap's name; the sources go unless they are kept
         let keptTap = try require(run.recording.tapKeptURL, "name of the kept tap file")
         try RecordingFileStore.adoptMergedSystemAudio(merged: merged, tap: tapURL, keptTap: keptTap, backup: backupURL, call: callURL, keepSources: false)
@@ -665,7 +665,7 @@ func callAudioTests() async {
         expectEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
                     ["Recording at C (recovered).mp4", "Recording at C (recovered, unmixed, 4 audio tracks).mp4"], "the folder afterwards, without either tap's spans")
         expect(lines.count == 1 && lines[0].contains("mixed now"), "the report: \(lines)")
-        let strengths = try toneStrengths(folder.appendingPathComponent("Recording at C (recovered).mp4"), frequencies: [440, 2000])
+        let strengths = try await toneStrengths(folder.appendingPathComponent("Recording at C (recovered).mp4"), frequencies: [440, 2000])
         expect(strengths[1][510..<590].allSatisfy { $0 > 0.05 }, "the call tap's audio in the outage")
         expect(strengths[0][510..<590].allSatisfy { $0 < 0.01 }, "where the tap had nothing")
         expect(strengths[1][310..<490].allSatisfy { $0 < 0.01 } && strengths[0][310..<490].allSatisfy { $0 > 0.05 }, "and the tap alone where it was alive, though the call tap had sound too")

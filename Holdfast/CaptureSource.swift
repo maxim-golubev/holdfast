@@ -59,6 +59,17 @@ struct MicrophoneChoice {
     let captureDeviceID: String?
     /// The device the microphone is captured from at the start
     let active: MicDevice
+    /// Whether unavailability of `selection` was already announced when the recording started
+    let unavailableAnnounced: Bool
+
+    init(converter: MicConverter, selection: String, selectionName: String, captureDeviceID: String?, active: MicDevice, unavailableAnnounced: Bool = false) {
+        self.converter = converter
+        self.selection = selection
+        self.selectionName = selectionName
+        self.captureDeviceID = captureDeviceID
+        self.active = active
+        self.unavailableAnnounced = unavailableAnnounced
+    }
 }
 
 /// The capture of one recording: what ScreenCaptureKit captures (`filter(for:content:)`), how
@@ -82,35 +93,38 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     /// then. The setting itself may be changed while the recording runs; this recording keeps its own.
     let micSelection: String
     let micSelectionName: String
-    /// The device the microphone is being captured from. `MicDevices` changes it when the devices change.
+    /// The device the microphone is being captured from. `MicSwitchController` updates it after a switch succeeds.
     var micActiveDevice: MicDevice?
     /// The raw microphone the stream captures `micActiveDevice` through, without macOS's noise suppression; nil while
-    /// it captures the device itself. `MicDevices` sets it; it is removed once the stream no longer captures from it.
+    /// it captures the device itself. Updated only after `applyConfiguration` succeeds and removed once no longer used.
     var rawMic: RawMic?
     /// Every raw microphone created for this recording that has not yet been removed (including one the stream is
-    /// still switching away from). `stop` and `releaseStream` destroy every remaining one so none can leak.
+    /// still switching away from or settling). `stop` and `releaseStream` destroy every remaining one so none can leak.
     private(set) var liveRawMics = [RawMic]()
-    /// Device UIDs whose raw microphone has failed in this recording; cleared for a device when it disconnects so a
-    /// reconnect can try raw capture again.
-    var rawMicFailedUIDs = Set<String>()
-    /// Device UIDs that have already used their one startup settle retry for `RawMic`, preventing Core Audio
-    /// device-list notifications from our own public aggregate from looping retries indefinitely.
-    var rawMicRetriedUIDs = Set<String>()
-    /// Whether unavailability of `micSelection` has already been announced during this recording
-    var unavailableAnnounced = false
-    /// What the microphone output delivers, for `MicDevices` to judge the raw microphone by
+    /// What the microphone output delivers, for `MicSwitchController` to judge the raw microphone by
     let microphoneHeard = MicrophoneHeard()
+    /// Per-recording microphone switching and `RawMic` watchdog state. Main thread only.
+    let micSwitch: MicSwitchController
 
-    private var stream: SCStream?
-    /// Set by `releaseStream()` / `stop(_:)` so a late-completing `startCapture()` after a timeout immediately stops
-    /// its stream instead of leaving a zombie capture running in `replayd`.
-    private let streamReleased = Atomic<Bool>(false)
-    /// Set when `SCStream` already ended on its own (`didStopWithError`), so `stop(_:)` skips a redundant `stopCapture`.
-    private let streamEndedBySystem = Atomic<Bool>(false)
-    /// The system audio when a process tap records it, nil when the stream does (or nothing does)
-    private var systemAudio: SystemAudioSource?
-    /// The call tap beside it, nil without the tap
-    private var callAudio: CallAudioSource?
+    private enum Lifecycle {
+        case idle
+        case starting
+        case running
+        case endedBySystem
+        case stopped
+        case released
+    }
+
+    private struct StreamState {
+        var lifecycle: Lifecycle = .idle
+        var stream: SCStream?
+        var systemAudio: SystemAudioSource?
+        var callAudio: CallAudioSource?
+    }
+
+    /// Synchronizes `SCStream` and tap ownership across `addOutputs`, `start`, `stop`, `releaseStream`,
+    /// `applyConfiguration`, `didStopWithError`, and `currentTapGeneration` so no timeout race can leak a live stream.
+    private let state: Mutex<StreamState>
     /// Whether this recording captures system audio
     private let recordsSystemAudio: Bool
     /// Whether the stream's system audio is the backup of the tap's (`CaptureSample.Kind.backupAudio`)
@@ -128,19 +142,24 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
          systemAudio: SystemAudioSource?, callAudio: CallAudioSource?, queue: DispatchQueue, onSample: @escaping (CaptureSample) -> Void,
          onStop: @escaping (CaptureSource, Error) -> Void) {
         self.configuration = configuration
-        self.systemAudio = systemAudio
-        self.callAudio = callAudio
+        self.state = Mutex(StreamState(lifecycle: .idle, stream: nil, systemAudio: systemAudio, callAudio: callAudio))
         self.recordsSystemAudio = recording.systemAudio
         self.streamAudioIsBackup = recording.systemAudioBackup
         self.recordsMic = recording.recordMic
         self.micSelection = microphone?.selection ?? "default"
         self.micSelectionName = microphone?.selectionName ?? "default"
         self.micActiveDevice = microphone?.active
+        self.micSwitch = MicSwitchController(selection: microphone?.selection ?? "default",
+                                             activeDeviceID: microphone?.active.id,
+                                             currentCaptureDeviceID: configuration.microphoneCaptureDeviceID,
+                                             unavailableAnnounced: microphone?.unavailableAnnounced ?? false)
         self.queue = queue
         self.onSample = onSample
         self.onStop = onStop
         super.init()
-        stream = SCStream(filter: filter, configuration: configuration, delegate: self)
+        self.micSwitch.attach(self)
+        let created = SCStream(filter: filter, configuration: configuration, delegate: self)
+        self.state.withLock { $0.stream = created }
     }
 
     /// Records a newly created `RawMic` so `stop` / `releaseStream` always destroy it even if a switch is in flight
@@ -248,7 +267,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     static func configuration(for recording: RecordingContext, target: CaptureTarget, filter: SCContentFilter, microphoneDeviceID: String?) -> SCStreamConfiguration {
         let audioOnly = recording.audioOnly
         // HDR uses the local display preset; see https://developer.apple.com/videos/play/wwdc2024/10088/?time=191 for the canonical display alternative
-        let conf = AppSettings.recordHDR ? SCStreamConfiguration(preset: .captureHDRStreamLocalDisplay) : SCStreamConfiguration()
+        let conf = recording.recordHDR ? SCStreamConfiguration(preset: .captureHDRStreamLocalDisplay) : SCStreamConfiguration()
         conf.width = 2
         conf.height = 2
 
@@ -257,7 +276,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
             conf.height = Int(filter.contentRect.height) * (AppSettings.recordsPixels ? Int(filter.pointPixelScale) : 1)
 
             conf.showsCursor = AppSettings.showMouse
-            if !AppSettings.recordHDR {
+            if !recording.recordHDR {
                 conf.pixelFormat = kCVPixelFormatType_32BGRA
                 conf.colorSpaceName = CGColorSpace.sRGB
             } else {
@@ -293,6 +312,10 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
                 conf.height = Int(conf.sourceRect.height) * (AppSettings.recordsPixels ? Int(filter.pointPixelScale) : 1)
             }
         }
+        if !audioOnly, conf.width >= 1, conf.height >= 1 {
+            conf.width = max(2, conf.width & ~1)
+            conf.height = max(2, conf.height & ~1)
+        }
         return conf
     }
 
@@ -300,16 +323,42 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
 
     /// Every output is delivered on the same serial queue, so the writer is never used concurrently
     func addOutputs() throws {
-        guard let stream = stream else { return }
+        let stream = state.withLock { s -> SCStream? in
+            guard s.lifecycle == .idle else { return nil }
+            return s.stream
+        }
+        guard let stream else { return }
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if recordsSystemAudio { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         if recordsMic { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
     }
 
     func start() async throws {
-        guard let stream = stream else { throw RecordingError("The screen capture is not available any more.") }
-        try await stream.startCapture()
-        if streamReleased.load(ordering: .acquiring) {
+        let stream = state.withLock { s -> SCStream? in
+            guard s.lifecycle == .idle, let active = s.stream else { return nil }
+            s.lifecycle = .starting
+            return active
+        }
+        guard let stream else { throw RecordingError("The screen capture is not available any more.") }
+        do {
+            try await stream.startCapture()
+        } catch {
+            state.withLock { s in
+                if s.lifecycle == .starting {
+                    s.lifecycle = .stopped
+                    s.stream = nil
+                }
+            }
+            throw error
+        }
+        let needsStop = state.withLock { s -> Bool in
+            if s.lifecycle == .starting {
+                s.lifecycle = .running
+                return false
+            }
+            return s.lifecycle == .released || s.lifecycle == .stopped
+        }
+        if needsStop {
             try? await stream.stopCapture()
         }
     }
@@ -318,17 +367,20 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     /// stream stop concurrently so a stalled Core Audio tap cannot block `SCStream.stopCapture`, and every tracked
     /// raw microphone is removed once the stream stops (or immediately if the stream is already gone).
     func stop(_ done: @escaping (Error?) -> Void) {
-        streamReleased.store(true, ordering: .releasing)
-        let stream = streamEndedBySystem.load(ordering: .acquiring) ? nil : self.stream
-        self.stream = nil
-        let systemAudio = self.systemAudio
-        self.systemAudio = nil
-        let callAudio = self.callAudio
-        self.callAudio = nil
+        let (stream, systemAudio, callAudio) = state.withLock { s -> (SCStream?, SystemAudioSource?, CallAudioSource?) in
+            let activeStream = (s.lifecycle == .running) ? s.stream : nil
+            let sys = s.systemAudio
+            let call = s.callAudio
+            s.lifecycle = .stopped
+            s.stream = nil
+            s.systemAudio = nil
+            s.callAudio = nil
+            return (activeStream, sys, call)
+        }
         self.rawMic = nil
         let rawMics = self.liveRawMics
         self.liveRawMics = []
-        MicDevices.stopWatching(for: self)
+        micSwitch.stop()
 
         let group = DispatchGroup()
         let errorLock = NSLock()
@@ -366,33 +418,60 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         }
     }
 
+    var currentTapGeneration: Int? {
+        state.withLock { $0.systemAudio }?.currentGeneration
+    }
+
     func rebuildDeafTap() {
-        systemAudio?.rebuildDeaf()
+        rebuildDeafTap(generation: nil)
+    }
+
+    func rebuildDeafTap(generation: Int?) {
+        state.withLock { $0.systemAudio }?.rebuildDeaf(generation: generation)
     }
 
     func tapHeardAgain() {
-        systemAudio?.heardAgain()
+        state.withLock { $0.systemAudio }?.heardAgain()
     }
 
-    /// Gives up a stream that was never started or has stopped by itself, so the stream and this object, which is
-    /// its delegate and its output, do not keep each other. The tap is torn down with it: the recording is over.
+    /// Gives up a stream that was never started, timed out during start, or stopped by itself, so the stream and this
+    /// object do not keep each other. If `start()` already transitioned to `.running` just before `releaseStream()`
+    /// ran, `releaseStream()` stops it here; if `start()` is still in flight, `start()` sees `.released` and stops it
+    /// as soon as `startCapture()` returns. The taps and any raw microphones are torn down with it.
     func releaseStream() {
-        streamReleased.store(true, ordering: .releasing)
-        stream = nil
+        let (streamToStop, systemAudio, callAudio) = state.withLock { s -> (SCStream?, SystemAudioSource?, CallAudioSource?) in
+            let activeStream = (s.lifecycle == .running) ? s.stream : nil
+            let sys = s.systemAudio
+            let call = s.callAudio
+            s.lifecycle = .released
+            s.stream = nil
+            s.systemAudio = nil
+            s.callAudio = nil
+            return (activeStream, sys, call)
+        }
         systemAudio?.stop()
-        systemAudio = nil
         callAudio?.stop()
-        callAudio = nil
         rawMic = nil
         let rawMics = liveRawMics
         liveRawMics = []
-        MicDevices.stopWatching(for: self)
-        rawMics.forEach { $0.remove() }
+        micSwitch.stop()
+        if let streamToStop {
+            streamToStop.stopCapture { _ in
+                rawMics.forEach { $0.remove() }
+                withExtendedLifetime(streamToStop) {}
+            }
+        } else {
+            rawMics.forEach { $0.remove() }
+        }
     }
 
     /// Tells the stream about a change made to `configuration`, which is how the microphone device is switched
     func applyConfiguration(_ done: @escaping (Error?) -> Void) {
-        guard let stream = stream else {
+        let stream = state.withLock { s -> SCStream? in
+            guard s.lifecycle == .idle || s.lifecycle == .starting || s.lifecycle == .running else { return nil }
+            return s.stream
+        }
+        guard let stream else {
             return done(RecordingError("The screen capture stream is no longer active."))
         }
         stream.updateConfiguration(configuration, completionHandler: done)
@@ -430,7 +509,12 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        streamEndedBySystem.store(true, ordering: .releasing)
+        state.withLock { s in
+            if s.lifecycle == .idle || s.lifecycle == .starting || s.lifecycle == .running {
+                s.lifecycle = .endedBySystem
+                s.stream = nil
+            }
+        }
         RecLog.write("The capture stream stopped: \(error.localizedDescription)")
         onStop(self, error)
     }

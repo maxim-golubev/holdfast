@@ -589,6 +589,260 @@ enum RawMicCheck {
     }
 }
 
+/// Pure per-recording state machine for microphone switching and `RawMic` lifecycle.
+/// Decides whether `SCStream.updateConfiguration` is needed, reuses the same `RawMic` aggregate across its settle
+/// retry, keeps `activeDeviceID`/`activeRawUID` intact until `applyConfiguration` succeeds (preserving any running
+/// `RawMicCheck` watchdog on rollback), and guarantees fallback to direct capture after `RawMic` fails even when
+/// `retriesLeft == 0`.
+struct MicSwitchState: Equatable {
+    struct DeviceSnapshot: Equatable {
+        let id: String
+        let name: String
+        let inAVCapture: Bool
+        let hasSuppression: Bool
+    }
+
+    struct PendingRaw: Equatable {
+        let sourceID: String
+        let rawUID: String
+        var retried: Bool
+    }
+
+    struct ApplyPlan: Equatable {
+        let wantedID: String
+        let wantedName: String
+        let inAVCapture: Bool
+        let useRawMic: Bool
+        /// Non-nil when retrying an already-created `RawMic` aggregate after settle (same UID, no recreate)
+        let reuseRawUID: String?
+        /// The `microphoneCaptureDeviceID` when `useRawMic == false`
+        let directCaptureDeviceID: String?
+        let notifyUnavailable: Bool
+        let isDeviceChange: Bool
+        let changeReason: String
+    }
+
+    enum Action: Equatable {
+        case none
+        case retryLater(delay: Double)
+        case apply(ApplyPlan)
+    }
+
+    struct Evaluation: Equatable {
+        let action: Action
+        /// A pending settle-retry `RawMic` UID that is no longer needed because the target device changed, disappeared, or no longer wants raw capture
+        let discardPendingRawUID: String?
+    }
+
+    enum CompletionEffect: Equatable {
+        case succeeded(removePreviousRaw: Bool, startWatchdog: Bool, stopWatchdog: Bool, followUpDelay: Double?, followUpAnnounce: Bool)
+        case failed(destroyRawUID: String?, logSettleRetry: Bool, followUpDelay: Double?, followUpAnnounce: Bool)
+    }
+
+    private struct InFlightAttempt: Equatable {
+        let wantedID: String
+        let inAVCapture: Bool
+        let rawUID: String?
+        let appliedCaptureDeviceID: String?
+    }
+
+    static let defaultRetries = 3
+    static let settleRetryDelay = 0.8
+    static let directFallbackDelay = 0.5
+    static let normalRetryDelay = 2.0
+    static let followUpDelay = 0.2
+    static let enumerationRetryDelay = 1.0
+
+    let selection: String
+    private(set) var activeDeviceID: String?
+    private(set) var activeRawUID: String?
+    private(set) var currentCaptureDeviceID: String?
+    private(set) var unavailableAnnounced: Bool
+    private(set) var failedRawUIDs = Set<String>()
+    private(set) var pendingRaw: PendingRaw?
+    private(set) var needsFollowUp = false
+    private(set) var followUpAnnounce = false
+    private(set) var retriesLeft = 0
+    private var inFlightAttempt: InFlightAttempt?
+    var inFlight: Bool { inFlightAttempt != nil }
+
+    init(selection: String, activeDeviceID: String?, currentCaptureDeviceID: String?, unavailableAnnounced: Bool = false) {
+        self.selection = selection
+        self.activeDeviceID = activeDeviceID
+        self.currentCaptureDeviceID = currentCaptureDeviceID
+        self.unavailableAnnounced = unavailableAnnounced
+    }
+
+    mutating func resetRetries() {
+        retriesLeft = MicSwitchState.defaultRetries
+    }
+
+    /// Clears disconnected devices from `failedRawUIDs` and `pendingRaw` so reconnecting tries raw capture again.
+    /// Returns the UID of any discarded `pendingRaw` aggregate so the caller destroys it.
+    mutating func pruneDisconnected(connectedUIDs: Set<String>) -> String? {
+        if !failedRawUIDs.isEmpty {
+            failedRawUIDs = failedRawUIDs.filter { connectedUIDs.contains($0) }
+        }
+        if let pending = pendingRaw, !connectedUIDs.contains(pending.sourceID) {
+            pendingRaw = nil
+            return pending.rawUID
+        }
+        return nil
+    }
+
+    /// Evaluates what switch (if any) should happen for the current devices.
+    mutating func evaluate(selectedIsPresent: Bool, wanted: DeviceSnapshot?, announce: Bool) -> Evaluation {
+        if inFlight {
+            needsFollowUp = true
+            followUpAnnounce = followUpAnnounce || announce
+            return Evaluation(action: .none, discardPendingRawUID: nil)
+        }
+        if selectedIsPresent { unavailableAnnounced = false }
+        guard let wanted else {
+            let discarded = pendingRaw?.rawUID
+            pendingRaw = nil
+            return Evaluation(action: .none, discardPendingRawUID: discarded)
+        }
+
+        let wantRaw = wanted.hasSuppression && !failedRawUIDs.contains(wanted.id)
+
+        var discardPendingRawUID: String?
+        if let pending = pendingRaw, pending.sourceID != wanted.id || !wantRaw {
+            discardPendingRawUID = pending.rawUID
+            pendingRaw = nil
+        }
+
+        let hasActiveRaw = activeRawUID != nil
+        let targetCaptureNeedsBinding: Bool
+        if wantRaw {
+            targetCaptureNeedsBinding = false
+        } else if selectedIsPresent {
+            targetCaptureNeedsBinding = wanted.inAVCapture && currentCaptureDeviceID != wanted.id
+        } else {
+            // For "default" or absent-selection fallback, nil already instructs SCStream to use the system default input.
+            targetCaptureNeedsBinding = currentCaptureDeviceID != nil && currentCaptureDeviceID != wanted.id
+        }
+
+        let needsSwitch = wanted.id != activeDeviceID || wantRaw != hasActiveRaw || targetCaptureNeedsBinding
+        guard needsSwitch else {
+            if !wanted.inAVCapture && !hasActiveRaw && retriesLeft > 0 {
+                retriesLeft -= 1
+                return Evaluation(action: .retryLater(delay: MicSwitchState.enumerationRetryDelay), discardPendingRawUID: discardPendingRawUID)
+            }
+            return Evaluation(action: .none, discardPendingRawUID: discardPendingRawUID)
+        }
+
+        let reuseRawUID = (wantRaw && pendingRaw?.sourceID == wanted.id) ? pendingRaw?.rawUID : nil
+        let directCaptureID = wanted.inAVCapture ? wanted.id : nil
+        let notifyUnavailable = announce && selection != "default" && !selectedIsPresent && !unavailableAnnounced
+        let reason = selection == "default" ? "the default input changed"
+            : (selectedIsPresent ? "the chosen microphone is back" : "the chosen microphone is gone")
+        let plan = ApplyPlan(wantedID: wanted.id, wantedName: wanted.name, inAVCapture: wanted.inAVCapture,
+                             useRawMic: wantRaw, reuseRawUID: reuseRawUID, directCaptureDeviceID: directCaptureID,
+                             notifyUnavailable: notifyUnavailable, isDeviceChange: wanted.id != activeDeviceID,
+                             changeReason: reason)
+        return Evaluation(action: .apply(plan), discardPendingRawUID: discardPendingRawUID)
+    }
+
+    /// Marks `deviceID` as unable to create a `RawMic` so the immediate re-evaluation falls back to direct capture.
+    mutating func rawMicCreationFailed(for deviceID: String) {
+        failedRawUIDs.insert(deviceID)
+    }
+
+    /// Records that `applyConfiguration` is now in flight without mutating `activeDeviceID` or `activeRawUID`.
+    mutating func beginApply(plan: ApplyPlan, rawUID: String?) {
+        if plan.notifyUnavailable { unavailableAnnounced = true }
+        inFlightAttempt = InFlightAttempt(wantedID: plan.wantedID, inAVCapture: plan.inAVCapture, rawUID: rawUID,
+                                          appliedCaptureDeviceID: rawUID ?? plan.directCaptureDeviceID)
+    }
+
+    /// Resolves the in-flight `applyConfiguration`. Only commits `activeDeviceID`/`activeRawUID` on success so
+    /// rollback never kills an already-running `RawMicCheck` watchdog.
+    mutating func completeApply(succeeded: Bool) -> CompletionEffect {
+        let attempt = inFlightAttempt
+        inFlightAttempt = nil
+        let followUp = needsFollowUp
+        let followUpAnn = followUpAnnounce
+        needsFollowUp = false
+        followUpAnnounce = false
+
+        guard let attempt else {
+            return .failed(destroyRawUID: nil, logSettleRetry: false,
+                           followUpDelay: followUp ? MicSwitchState.followUpDelay : nil,
+                           followUpAnnounce: followUp ? followUpAnn : false)
+        }
+
+        if succeeded {
+            let hadPreviousRaw = activeRawUID != nil && activeRawUID != attempt.rawUID
+            activeDeviceID = attempt.wantedID
+            activeRawUID = attempt.rawUID
+            currentCaptureDeviceID = attempt.appliedCaptureDeviceID
+            if let rawUID = attempt.rawUID, pendingRaw?.rawUID == rawUID {
+                pendingRaw = nil
+            }
+            let delay: Double?
+            let announce: Bool
+            if followUp {
+                delay = MicSwitchState.followUpDelay
+                announce = followUpAnn
+            } else if !attempt.inAVCapture && attempt.rawUID == nil && retriesLeft > 0 {
+                retriesLeft -= 1
+                delay = MicSwitchState.enumerationRetryDelay
+                announce = false
+            } else {
+                delay = nil
+                announce = false
+            }
+            return .succeeded(removePreviousRaw: hadPreviousRaw, startWatchdog: attempt.rawUID != nil,
+                              stopWatchdog: attempt.rawUID == nil && hadPreviousRaw,
+                              followUpDelay: delay, followUpAnnounce: announce)
+        }
+
+        var destroyRawUID: String?
+        var logSettleRetry = false
+        var guaranteedDelay: Double?
+        if let rawUID = attempt.rawUID {
+            if pendingRaw?.rawUID == rawUID && pendingRaw?.retried == true {
+                // Already retried this aggregate after settle: destroy it, blacklist the source, and fall back to direct mic
+                pendingRaw = nil
+                destroyRawUID = rawUID
+                failedRawUIDs.insert(attempt.wantedID)
+                guaranteedDelay = MicSwitchState.directFallbackDelay
+            } else {
+                // Keep the SAME aggregate alive so replayd can finish discovering its UID before retry
+                pendingRaw = PendingRaw(sourceID: attempt.wantedID, rawUID: rawUID, retried: true)
+                logSettleRetry = true
+                guaranteedDelay = MicSwitchState.settleRetryDelay
+            }
+        }
+
+        let delay: Double?
+        let announce: Bool
+        if followUp {
+            // Preserve the full settle delay when a Core Audio device notification arrived during attempt 1
+            delay = logSettleRetry ? max(MicSwitchState.followUpDelay, guaranteedDelay ?? MicSwitchState.settleRetryDelay) : MicSwitchState.followUpDelay
+            announce = followUpAnn
+        } else if let guaranteed = guaranteedDelay {
+            delay = guaranteed
+            announce = false
+        } else if retriesLeft > 0 {
+            retriesLeft -= 1
+            delay = MicSwitchState.normalRetryDelay
+            announce = false
+        } else {
+            delay = nil
+            announce = false
+        }
+        return .failed(destroyRawUID: destroyRawUID, logSettleRetry: logSettleRetry, followUpDelay: delay, followUpAnnounce: announce)
+    }
+
+    /// Records that `RawMicCheck` gave up on `sourceID`, blacklisting raw capture for this recording and resetting retries.
+    mutating func watchdogGaveUp(for sourceID: String) {
+        failedRawUIDs.insert(sourceID)
+        retriesLeft = MicSwitchState.defaultRetries
+    }
+}
+
 /// Failure injection for tests on the device. A real process tap cannot be made to fail on demand, so the repair
 /// of one that stops delivering, and of one that delivers only zeros, could otherwise never be watched in a real
 /// recording. It exists for those tests alone and is inert without its environment variables: they are read once

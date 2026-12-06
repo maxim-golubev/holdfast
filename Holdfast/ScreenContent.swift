@@ -24,12 +24,13 @@ enum ScreenContent {
     }
 
     /// Fetches the list again and calls `completion` on the main thread once `availableContent` holds it. A failed
-    /// fetch keeps the old list; a denied permission asks for it and quits instead of calling back.
-    static func updateAvailableContent(completion: @escaping @MainActor () -> Void) {
+    /// fetch keeps the old list; a denied permission asks for it and quits, calling `onDenied` instead of `completion`.
+    static func updateAvailableContent(onDenied: (@MainActor () -> Void)? = nil, completion: @escaping @MainActor () -> Void) {
         fetch { content, error in
             DispatchQueue.main.async {
                 if let error {
                     if case SCStreamError.userDeclined = error {
+                        onDenied?()
                         requestPermissions()
                         return
                     }

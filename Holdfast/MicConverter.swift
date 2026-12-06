@@ -184,12 +184,14 @@ final class MicConverter {
         // Frames to leave out at the front of this buffer, so that what follows starts exactly at the end of the track
         var skip: Int64 = 0
         var pendingShift: PendingShift?
+        var shiftReduction = CMTime.zero
         if nextPTS.isNumeric {
             var missing = CMTimeSubtract(start, nextPTS).value
             if missing > tolerance && shift > .zero {
-                // The buffers are no longer behind: take back as much of the shift as there is room for
+                // The buffers are no longer behind: plan to take back as much of the shift as there is room for,
+                // committed only after `resample` and `append` succeed.
                 let back = min(shift, CMTime(value: missing, timescale: MicConverter.sampleRate))
-                shift = CMTimeSubtract(shift, back)
+                shiftReduction = back
                 start = CMTimeSubtract(start, back)
                 missing = CMTimeSubtract(start, nextPTS).value
             }
@@ -217,6 +219,9 @@ final class MicConverter {
             converted = rest
         }
         guard let buffer = makeSampleBuffer(from: converted), append(buffer) else { buffersFailed += 1; return false }
+        if shiftReduction > .zero {
+            shift = CMTimeSubtract(shift, shiftReduction)
+        }
         if let pending = pendingShift {
             shift = CMTimeAdd(shift, pending.lag)
             lateSecondsDropped += pending.dropped
@@ -325,6 +330,8 @@ final class MicConverter {
             guard let silent = silence(frames: count), append(silent) else { return false }
             silenceFrames += count
             advance(by: count)
+            // The end of the track is now unanchored silence until an audio buffer is appended cleanly
+            aligning = true
             left -= count
         }
         return true

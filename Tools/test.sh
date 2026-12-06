@@ -25,11 +25,20 @@ sources=(
 )
 mkdir -p build/tests
 binary=build/tests/tests
-# Rebuilt when a source is newer than the binary or the list of sources is not the one it was built from
+# Link LAME when a Release build has already compiled it, so MP3 encoding tests run automatically without breaking clean checkouts
+lame_args=()
+lame_obj=build/Build/Products/Release/LAME.o
+lame_map=build/Build/Intermediates.noindex/GeneratedModuleMaps/LAME.modulemap
+lame_inc=build/SourcePackages/checkouts/SwiftLAME/Sources/LAME/include
+if [[ -f $lame_obj && -f $lame_map && -d $lame_inc ]]; then
+  lame_args=(-Xcc "-I$lame_inc" -Xcc "-fmodule-map-file=$lame_map" "$lame_obj")
+fi
+build_key="$sources $lame_args"
+# Rebuilt when a source is newer than the binary or the list of sources/flags is not the one it was built from
 # (a test file that was removed or renamed must not keep running from the old binary)
-if [[ ! -x $binary || "$(<$binary.sources)" != "$sources" || -n $(find $sources Tools/test.sh -newer $binary) ]] 2>/dev/null; then
+if [[ ! -x $binary || "$(<$binary.sources)" != "$build_key" || -n $(find $sources Tools/test.sh -newer $binary) ]] 2>/dev/null; then
   rm -f $binary $binary.sources
-  swiftc -Onone -suppress-warnings -swift-version 5 -target arm64-apple-macosx15.0 -o $binary $sources || { echo "TESTS FAILED TO BUILD"; exit 1 }
-  print -r -- "$sources" > $binary.sources
+  swiftc -Onone -suppress-warnings -swift-version 5 -target arm64-apple-macosx15.0 -o $binary $sources "${lame_args[@]}" || { echo "TESTS FAILED TO BUILD"; exit 1 }
+  print -r -- "$build_key" > $binary.sources
 fi
 exec $binary "$@"

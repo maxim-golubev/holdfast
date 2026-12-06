@@ -91,33 +91,10 @@ func recordApart(_ folder: String, seconds: Double, sound: TestSound, tapDead: (
     return run
 }
 
-/// Loads audio tracks synchronously via the non-deprecated async `loadTracks` API (for sync test helpers)
-func loadAudioTracksSync(_ asset: AVURLAsset) throws -> [AVAssetTrack] {
-    final class Box: @unchecked Sendable {
-        var result: Result<[AVAssetTrack], Error>?
-    }
-    let box = Box()
-    let done = DispatchSemaphore(value: 0)
-    Task.detached {
-        do {
-            box.result = .success(try await asset.loadTracks(withMediaType: .audio))
-        } catch {
-            box.result = .failure(error)
-        }
-        done.signal()
-    }
-    done.wait()
-    switch box.result {
-    case .success(let tracks): return tracks.sorted { $0.trackID < $1.trackID }
-    case .failure(let error): throw error
-    case nil: throw TestError("failed to load audio tracks")
-    }
-}
-
 /// An audio track of a movie as one channel (the mean of its two), each buffer at its own time
-func monoTrack(_ url: URL, track index: Int) throws -> [Float] {
+func monoTrack(_ url: URL, track index: Int) async throws -> [Float] {
     let asset = AVURLAsset(url: url)
-    let tracks = try loadAudioTracksSync(asset)
+    let tracks = try await asset.loadTracks(withMediaType: .audio).sorted { $0.trackID < $1.trackID }
     guard index < tracks.count else { throw TestError("no audio track \(index)") }
     let reader = try AVAssetReader(asset: asset)
     let output = AVAssetReaderTrackOutput(track: tracks[index], outputSettings: [
@@ -324,7 +301,7 @@ func alignmentTests() async {
         expectEqual(plan.segments.map(\.source), [.tap], "the tap throughout")
         expect(RecLog.lines.contains { $0.contains("System audio in the mix:") && $0.contains("0.0 s from the backup in 0 stretches") }, "0.0 s from the backup: \(RecLog.lines)")
         expect(RecLog.lines.contains { $0.hasPrefix("System audio alignment: the tap's audio is 52.4 ms later than the backup's") && $0.contains("windows agree") }, "one line with the offset and the windows: \(RecLog.lines)")
-        let tap = try monoTrack(run.recording.rawURL, track: 0), backup = try monoTrack(run.recording.rawURL, track: 1), mix = try monoTrack(mixURL, track: 0)
+        let tap = try await monoTrack(run.recording.rawURL, track: 0), backup = try await monoTrack(run.recording.rawURL, track: 1), mix = try await monoTrack(mixURL, track: 0)
         // The tracks as recorded, and the mix
         let inTap = clicks(in: tap, from: 4.5, to: 5.5), inBackup = clicks(in: backup, from: 4.5, to: 5.5), inMix = clicks(in: mix, from: 4.5, to: 5.5)
         expectEqual([inTap.count, inBackup.count, inMix.count], [1, 1, 1], "the click once in each")
@@ -368,7 +345,7 @@ func alignmentTests() async {
         let mixFirst = try await mixTrack.first?.load(.segments).first
         expect(mixFirst?.isEmpty == false, "the mix's audio begins with the picture")
         // Read as a player plays them: every track on the file's timeline
-        let tap = try monoTrack(run.recording.rawURL, track: 0), backup = try monoTrack(run.recording.rawURL, track: 1), mix = try monoTrack(mixURL, track: 0)
+        let tap = try await monoTrack(run.recording.rawURL, track: 0), backup = try await monoTrack(run.recording.rawURL, track: 1), mix = try await monoTrack(mixURL, track: 0)
         func found(_ reference: [Float], in other: [Float]) -> Int? {
             let searched = Array(other[(192_000 - 14400)..<(240_000 + 14400)])
             return SystemAudioAlignment.lag(of: Array(reference[192_000..<240_000]), in: searched, margin: 14400, most: 12000, width: 24)
@@ -400,7 +377,7 @@ func alignmentTests() async {
             expectClose(plan.segments[1].end, 11 - delay, within: 0.001, "to where it begins again")
         }
         expect(RecLog.lines.contains { $0.contains("System audio in the mix:") && $0.contains("3.0 s from the backup in 1 stretch") }, "the log: \(RecLog.lines)")
-        let backup = try monoTrack(run.recording.rawURL, track: 1), mix = try monoTrack(mixURL, track: 0)
+        let backup = try await monoTrack(run.recording.rawURL, track: 1), mix = try await monoTrack(mixURL, track: 0)
         for (name, time) in [("where the tap died", 8 - delay), ("where it came back", 11 - delay), ("inside the outage", 9.5), ("far from it", 4.0)] {
             let inMix = clicks(in: mix, from: time - 0.3, to: time + 0.3), inBackup = clicks(in: backup, from: time - 0.3, to: time + 0.3)
             expectEqual(inMix.count, 1, "the click \(name) is in the mix once: \(inMix)")
@@ -424,7 +401,7 @@ func alignmentTests() async {
             expectClose(plan.segments[1].start, 6 - delay, within: 0.06, "the backup from where the zeros begin")
             expectClose(plan.segments[1].end, 11 - delay, within: 0.06, "to where they end")
         }
-        let backup = try monoTrack(run.recording.rawURL, track: 1), mix = try monoTrack(mixURL, track: 0)
+        let backup = try await monoTrack(run.recording.rawURL, track: 1), mix = try await monoTrack(mixURL, track: 0)
         expect(likeness(mix, backup, from: 6.2, to: 10.8) > 0.8, "the backup's sound where the tap had none: \(likeness(mix, backup, from: 6.2, to: 10.8))")
         expectEqual(clicks(in: mix, from: 8, to: 9).count, 1, "with its click")
         expect(likeness(mix, backup, from: 1, to: 15) > 0.8, "and one sound from start to end: \(likeness(mix, backup, from: 1, to: 15))")
@@ -437,7 +414,7 @@ func alignmentTests() async {
         expectEqual(plan.alignment, SystemAudioAlignment.Measurement.none, "nothing to measure by")
         expectEqual(plan.segments.map(\.source), [.tap], "the tap throughout")
         expect(RecLog.lines.contains { $0.hasPrefix("System audio alignment: not measured") && $0.contains("used as it was stamped") }, "the log says so: \(RecLog.lines)")
-        let tap = try monoTrack(run.recording.rawURL, track: 0), mix = try monoTrack(mixURL, track: 0)
+        let tap = try await monoTrack(run.recording.rawURL, track: 0), mix = try await monoTrack(mixURL, track: 0)
         let inTap = clicks(in: tap, from: 3.5, to: 4.5), inMix = clicks(in: mix, from: 3.5, to: 4.5)
         expectEqual([inTap.count, inMix.count], [1, 1], "the click once in each")
         if let tapClick = inTap.first, let mixClick = inMix.first {

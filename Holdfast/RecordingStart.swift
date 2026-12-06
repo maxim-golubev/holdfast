@@ -31,22 +31,25 @@ extension RecorderController {
     func start(type streamType: StreamType, display: SCDisplay?, windows: [SCWindow]?, applications: [SCRunningApplication]?, fastStart: Bool = false, recordMic micOverride: Bool? = nil, autoStop: Int = 0, area: NSRect? = nil) {
         let needsMicPermission = (micOverride ?? AppSettings.recordMic) && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
         let needsSystemAudioPermission = RecordingContext.wantsSystemAudio(audioOnly: streamType == .systemaudio, fastStart: fastStart) && SystemAudioPermission.status() == .notDetermined
-        if needsMicPermission || needsSystemAudioPermission {
+        let requested = needsMicPermission || needsSystemAudioPermission
+        if requested {
             guard beginPermissionRequest() else { return }
         }
         let startNow = { [self] in
-            if quitRequested {
-                environment.startAbandoned()
+            if requested {
+                if quitRequested {
+                    environment.startAbandoned()
+                    endPermissionRequest()
+                    return
+                }
                 endPermissionRequest()
-                return
             }
-            endPermissionRequest()
             startAsked(type: streamType, display: display, windows: windows, applications: applications, fastStart: fastStart, recordMic: micOverride, autoStop: autoStop, area: area)
         }
         // The system audio permission the same way, before anything starts: its answer decides whether the system
         // audio comes from a process tap or, without call audio, from the screen capture (`record`)
-        let askSystemAudio = {
-            guard RecordingContext.wantsSystemAudio(audioOnly: streamType == .systemaudio, fastStart: fastStart),
+        let askSystemAudio = { [self] in
+            guard !quitRequested, needsSystemAudioPermission,
                   SystemAudioPermission.status() == .notDetermined else { return startNow() }
             SystemAudioPermission.request { granted in
                 RecLog.write("System audio permission asked for: \(granted.map { $0 ? "allowed" : "not allowed" } ?? "it cannot be asked for")")
@@ -127,7 +130,7 @@ extension RecorderController {
         // A recording that was asked to have the microphone never starts without it unnoticed: a microphone that
         // turns up later cannot be added to it. Cancel is the default button. `UserNotice.askAlert` runs on the main
         // run loop without blocking the main queue or the cooperative thread pool; the session stays in `starting`
-        // meanwhile, and a Stop or Quit requested during the alert abandons the start immediately.
+        // meanwhile, and a Stop or Quit requested during the alert abandons the start once the alert is dismissed.
         let message = problem + " " + "A recording started now has no microphone track, and one cannot be added while it runs. Cancel, connect the microphone and start again, or record without it."
         Task { @MainActor [self] in
             let answer = await UserNotice.askAlert(level: .critical, title: "Microphone Not Available", message: message, button1: "Cancel", button2: "Record Without Microphone")
@@ -203,7 +206,7 @@ extension RecorderController {
         }
         let body = String(format: "\"%@\" is not connected. Recording with the default microphone \"%@\" instead.", selectedName, defaultDevice.name)
         UserNotice.showNotification(.problem, title: "Microphone Unavailable", body: body, id: "holdfast.microphone.\(UUID().uuidString)")
-        return (MicrophoneChoice(converter: converter, selection: selected, selectionName: selectedName, captureDeviceID: nil, active: defaultDevice), nil)
+        return (MicrophoneChoice(converter: converter, selection: selected, selectionName: selectedName, captureDeviceID: nil, active: defaultDevice, unavailableAnnounced: true), nil)
     }
 
     /// Not on the main thread: creating the stream and starting the capture take their time. `permission` is the
@@ -215,14 +218,11 @@ extension RecorderController {
         let deliver: (CaptureSample) -> Void = { session.received($0) }
 
         let conf = CaptureSource.configuration(for: recording, target: target, filter: filter, microphoneDeviceID: microphone?.captureDeviceID)
-        if !audioOnly, conf.width >= 1, conf.height >= 1 {
-            conf.width = max(2, conf.width & ~1)
-            conf.height = max(2, conf.height & ~1)
-        }
 
         // Check hardware H.264 support before starting taps or creating video files, using an async alert that never
         // blocks Swift Concurrency's cooperative thread pool.
-        if !audioOnly && !AppSettings.usesHEVC && !Encoder.encodesInHardware(kCMVideoCodecType_H264, width: Int32(conf.width), height: Int32(conf.height)) {
+        var usesHEVC = recording.usesHEVC
+        if !audioOnly && !usesHEVC && !Encoder.encodesInHardware(kCMVideoCodecType_H264, width: Int32(conf.width), height: Int32(conf.height)) {
             let button = await UserNotice.askAlert(
                 level: .critical,
                 title: "Encoder Warning",
@@ -230,7 +230,10 @@ extension RecorderController {
                 button1: "Use H.265",
                 button2: "Continue with H.264"
             )
-            if button == .alertFirstButtonReturn { AppSettings.encoder = .h265 }
+            if button == .alertFirstButtonReturn {
+                usesHEVC = true
+                await MainActor.run { AppSettings.encoder = .h265 }
+            }
         }
 
         let cancelledEarly = await MainActor.run { session.hasPendingStop || RecorderController.shared.quitRequested }
@@ -242,9 +245,10 @@ extension RecorderController {
         // Prepare the video writer on `session.queue` before starting taps so `MovieWriter` is never mutated
         // concurrently with sample delivery.
         if !audioOnly {
+            let useHEVC = usesHEVC
             do {
                 try session.queue.sync {
-                    try writer.prepareVideo(width: conf.width, height: conf.height)
+                    try writer.prepareVideo(width: conf.width, height: conf.height, usesHEVC: useHEVC)
                 }
             } catch {
                 await failStart(session, error: error)
@@ -319,7 +323,6 @@ extension RecorderController {
                     let awake = SleepAssertion(reason: "Screen recording in progress")
                     session.whenStopped { awake.release() }
                 }
-                if recording.recordMic { MicDevices.recordingStarted() }
                 // The file that is written to all along: in a package, its system audio file
                 let file = recording.systemAudioURL ?? recording.rawURL
                 let watch = RecordingFileStore(directory: recording.saveDirectory).watch(file: file, onLow: { [weak session] free in
@@ -334,6 +337,7 @@ extension RecorderController {
                 })
                 session.whenStopped { watch.cancel() }
             }
+            if recording.recordMic { MicDevices.recordingStarted() }
         }
     }
 }

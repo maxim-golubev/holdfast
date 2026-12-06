@@ -58,8 +58,14 @@ struct RecordingFileStore {
     /// is started in the second another one was. `reserved` are the paths, without extension, that recordings which
     /// are not final yet have taken (`RecorderController.basesInUse`): such a recording may have no file under its
     /// name at this moment, and the new one must still get another name.
+    private static func trimmedDirectory(_ path: String) -> String {
+        var dir = path
+        while dir.count > 1 && dir.hasSuffix("/") { dir.removeLast() }
+        return dir
+    }
+
     func newBase(date: Date = Date(), reserved: Set<String> = []) -> String {
-        let dir = directory.count > 1 && directory.hasSuffix("/") ? String(directory.dropLast()) : directory
+        let dir = RecordingFileStore.trimmedDirectory(directory)
         let base = RecordingFileStore.basePath(directory: dir, prefix: prefix, date: date)
         let standardReserved = Set(reserved.map(RecordingFolders.standard))
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
@@ -79,15 +85,16 @@ struct RecordingFileStore {
 
     /// Path without extension for a single frame saved at `date`
     func newFrameBase(date: Date = Date()) -> String {
-        return RecordingFileStore.basePath(directory: directory, prefix: RecordingFileStore.framePrefix, date: date)
+        return RecordingFileStore.basePath(directory: RecordingFileStore.trimmedDirectory(directory), prefix: RecordingFileStore.framePrefix, date: date)
     }
 
     static func basePath(directory: String, prefix: String, date: Date) -> String {
+        let dir = trimmedDirectory(directory)
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "en_US_POSIX")
         dateFormatter.calendar = Calendar(identifier: .gregorian)
         dateFormatter.dateFormat = "y-MM-dd HH.mm.ss"
-        return directory + "/" + prefix + dateFormatter.string(from: date)
+        return (dir == "/" ? "/" : dir + "/") + prefix + dateFormatter.string(from: date)
     }
 
     /// `base` is the path of the final file without its extension
@@ -115,7 +122,7 @@ struct RecordingFileStore {
         do {
             try FileManager.default.removeItem(at: url)
         } catch {
-            print("Failed to remove \(url.lastPathComponent): \(error.localizedDescription)")
+            RecLog.write("Failed to remove \(url.lastPathComponent): \(error.localizedDescription)")
         }
     }
 
@@ -149,7 +156,7 @@ struct RecordingFileStore {
             do {
                 try manager.removeItem(at: url)
             } catch {
-                print("Failed to remove \(url.lastPathComponent): \(error.localizedDescription)")
+                RecLog.write("Failed to remove \(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
     }
@@ -190,6 +197,21 @@ struct RecordingFileStore {
         }
     }
 
+    /// Moves a completed staging file `staged` to a free name derived from `base`, `label`, and `ending`,
+    /// retrying on `NSFileWriteFileExistsError` so a concurrent collision never discards a finished mix.
+    static func publishFree(_ staged: URL, base: String, label: String?, ending: String) throws -> URL {
+        for attempt in 0..<10 {
+            let candidate = freeURL(base: base, label: label, ending: ending)
+            do {
+                try FileManager.default.moveItem(at: staged, to: candidate)
+                return candidate
+            } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError && attempt < 9 {
+                continue
+            }
+        }
+        throw RecordingError("Could not find a free name for the mixed recording.")
+    }
+
     /// Gives a recording that was written under its temporary name the name it is kept under. Nothing is deleted
     /// or replaced: when the name is taken or the rename fails, the recording stays where it is. Returns where it is afterwards.
     static func keep(written: URL, as kept: URL) -> URL {
@@ -197,7 +219,7 @@ struct RecordingFileStore {
             try FileManager.default.moveItem(at: written, to: kept)
             return kept
         } catch {
-            print("Failed to rename the unmixed recording: \(error.localizedDescription)")
+            RecLog.write("Failed to rename \(written.lastPathComponent): \(error.localizedDescription)")
             return written
         }
     }
@@ -209,16 +231,29 @@ struct RecordingFileStore {
     static let audioEndings: Set<String> = ["m4a", "caf", "flac", "mp3"]
     static let packageEnding = "qma"
 
-    /// What a temporary name is made of: `<base>.<marker>.<ending>`
+    /// What a leftover is: an unfinished recording, an interrupted mix/conversion, or a closed `.qma` package
+    /// interrupted mid-merge (`sys.mixing.*` inside).
     struct Leftover {
+        enum Kind: Equatable {
+            case recording
+            case mix
+            case packageMidMerge
+        }
         let url: URL
         /// Path of the final file without its extension
         let base: String
-        /// What an interrupted mix or conversion had written, as opposed to a recording
-        let isMix: Bool
+        let kind: Kind
         let ending: String
+        /// What an interrupted mix or conversion had written, as opposed to a recording
+        var isMix: Bool { kind == .mix }
         /// An audio-only recording (an audio file or a .qma package), which has no tracks to mix
         var isAudio: Bool { !RecordingFileStore.videoEndings.contains(ending.lowercased()) }
+    }
+
+    /// Single-pass directory scan result: unfinished leftovers and orphaned tap-spans files.
+    struct Scan {
+        let leftovers: [Leftover]
+        let orphanedSpans: [URL]
     }
 
     /// The files in the folder that this app left under a temporary name: `<prefix>….recording.<ext>` and
@@ -239,58 +274,146 @@ struct RecordingFileStore {
         }
     }
 
-    /// `leftovers()`, or nil when the folder cannot be listed: it is gone, it is no folder, or reading it is not
-    /// allowed. Then nothing is known about what it holds.
-    func leftoversIfReadable() -> [Leftover]? {
+    /// Standardized recording base for a leftover base, stripping backup/call suffixes so companion files map to the
+    /// same recording base as their `.tap-alive.txt`/`.call-alive.txt` spans.
+    static func recordingBase(for base: String) -> String {
+        let standard = RecordingFolders.standard(base)
+        for suffix in [backupSuffix, callSuffix] where standard.hasSuffix(suffix) {
+            return String(standard.dropLast(suffix.count))
+        }
+        return standard
+    }
+
+    /// Whether a `.qma` package still holds an unmerged `sys-backup.<format>` without `sys-tap.<format>`.
+    static func packageHasUnmergedBackup(_ package: URL) -> Bool {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: package.path),
+              let info = try? QmaInfo.read(package: package) else { return false }
+        let backup = package.appendingPathComponent("\(backupFileName).\(info.format)")
+        let keptTap = package.appendingPathComponent("\(tapFileName).\(info.format)")
+        return manager.fileExists(atPath: backup.path) && !manager.fileExists(atPath: keptTap.path)
+    }
+
+    /// Lists `directory` once, returning both leftovers and orphaned span files (excluding `protectedBases` and any
+    /// recording base that still has an unmerged system-audio backup on disk). Nil when the folder cannot be listed.
+    func scan(excluding protectedBases: Set<String> = []) -> Scan? {
         let folder = URL(fileURLWithPath: directory, isDirectory: true)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey]
         guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)) else { return nil }
-        return files.sorted { $0.path < $1.path }.compactMap { url in
+        let sorted = files.sorted { $0.path < $1.path }
+        let spanEndings = [".\(RecordingFileStore.tapSpansEnding)", ".\(RecordingFileStore.callSpansEnding)"]
+        let validMediaEndings = RecordingFileStore.videoEndings.union(RecordingFileStore.audioEndings)
+        var leftovers = [Leftover]()
+        var spans = [(url: URL, standardBase: String)]()
+        var entries = [(url: URL, isRegular: Bool, isDirectory: Bool)]()
+        entries.reserveCapacity(sorted.count)
+
+        for url in sorted {
+            let values = try? url.resourceValues(forKeys: keys)
+            let isRegular = values?.isRegularFile == true
+            let isDirectory = values?.isDirectory == true
+            entries.append((url, isRegular, isDirectory))
+            let name = url.lastPathComponent
+            if isRegular, !prefix.isEmpty, name.hasPrefix(prefix),
+               let matched = spanEndings.first(where: { name.hasSuffix($0) }),
+               name.count > prefix.count + matched.count {
+                let base = RecordingFolders.standard(String(url.path.dropLast(matched.count)))
+                spans.append((url, base))
+                continue
+            }
             let ending = url.pathExtension
-            let isPackage = ending.lowercased() == RecordingFileStore.packageEnding
-            guard isPackage || RecordingFileStore.videoEndings.union(RecordingFileStore.audioEndings).contains(ending.lowercased()) else { return nil }
+            let lowerEnding = ending.lowercased()
+            let isPackage = lowerEnding == RecordingFileStore.packageEnding
+            guard isPackage || validMediaEndings.contains(lowerEnding) else { continue }
             let stem = url.deletingPathExtension()
             let marker = stem.pathExtension
-            let values = try? url.resourceValues(forKeys: keys)
             if marker == RecordingFileStore.rawMarker || marker == RecordingFileStore.mixMarker {
                 let name = stem.deletingPathExtension().lastPathComponent
-                guard !prefix.isEmpty, name.hasPrefix(prefix), name.count > prefix.count else { return nil }
+                guard !prefix.isEmpty, name.hasPrefix(prefix), name.count > prefix.count else { continue }
                 // A package is a folder, everything else a file
-                guard (isPackage ? values?.isDirectory : values?.isRegularFile) == true else { return nil }
-                return Leftover(url: url, base: stem.deletingPathExtension().path, isMix: marker == RecordingFileStore.mixMarker, ending: ending)
-            }
-            // A `.qma` package already under its final name that was killed mid-merge still holds `sys.mixing.*`
-            if isPackage, values?.isDirectory == true {
+                guard isPackage ? isDirectory : isRegular else { continue }
+                let kind: Leftover.Kind = marker == RecordingFileStore.mixMarker ? .mix : .recording
+                leftovers.append(Leftover(url: url, base: stem.deletingPathExtension().path, kind: kind, ending: ending))
+            } else if isPackage && isDirectory {
+                // A `.qma` package already under its final name that was killed mid-merge still holds `sys.mixing.*`
                 let name = stem.lastPathComponent
                 guard !prefix.isEmpty, name.hasPrefix(prefix), name.count > prefix.count,
-                      !RecordingFileStore.packageStagingFiles(in: url).isEmpty else { return nil }
-                return Leftover(url: url, base: stem.path, isMix: false, ending: ending)
+                      !RecordingFileStore.packageStagingFiles(in: url).isEmpty else { continue }
+                leftovers.append(Leftover(url: url, base: stem.path, kind: .packageMidMerge, ending: ending))
             }
-            return nil
         }
+
+        guard !spans.isEmpty else { return Scan(leftovers: leftovers, orphanedSpans: []) }
+
+        var activeBases = Set(protectedBases.map(RecordingFileStore.recordingBase))
+        for leftover in leftovers {
+            activeBases.insert(RecordingFileStore.recordingBase(for: leftover.base))
+        }
+
+        let unchecked = Set(spans.map(\.standardBase)).subtracting(activeBases)
+        if !unchecked.isEmpty {
+            let regularNames = Set(entries.filter(\.isRegular).map { $0.url.lastPathComponent })
+            for base in unchecked {
+                let baseName = (base as NSString).lastPathComponent
+                if RecordingFileStore.hasUnmergedBackup(baseName: baseName, in: entries, regularNames: regularNames) {
+                    activeBases.insert(base)
+                }
+            }
+        }
+
+        let orphaned = spans.filter { !activeBases.contains($0.standardBase) }.map(\.url)
+        return Scan(leftovers: leftovers, orphanedSpans: orphaned)
+    }
+
+    /// Whether `entries` contains an unmerged system-audio backup for `baseName` — either a `.qma` package containing
+    /// `sys-backup.*` without `sys-tap.*`, or a standalone `<baseName> (system audio backup)…` file without a matching
+    /// `<baseName> (system audio tap)…` file.
+    private static func hasUnmergedBackup(
+        baseName: String,
+        in entries: [(url: URL, isRegular: Bool, isDirectory: Bool)],
+        regularNames: Set<String>
+    ) -> Bool {
+        let backupPrefix = baseName + backupSuffix
+        let tapPrefix = baseName + tapSuffix
+        let hasKeptTap = regularNames.contains { name in
+            name.hasPrefix(tapPrefix + ".") || name.hasPrefix(tapPrefix + " (")
+        }
+        for entry in entries {
+            let name = entry.url.lastPathComponent
+            let ext = entry.url.pathExtension.lowercased()
+            if entry.isDirectory && ext == packageEnding {
+                let stem = entry.url.deletingPathExtension().lastPathComponent
+                let matchesPackage: Bool
+                if stem == baseName || stem == "\(baseName).\(rawMarker)" {
+                    matchesPackage = true
+                } else if stem.hasPrefix("\(baseName) (\(RecoveryNames.recovered)") && stem.hasSuffix(")") {
+                    matchesPackage = true
+                } else if stem.hasPrefix("\(baseName) (") && stem.hasSuffix(")") {
+                    // Fallback-numbered rename (e.g. `<base> (2).qma`) counts only if it does not own its own spans
+                    matchesPackage = !regularNames.contains("\(stem).\(tapSpansEnding)")
+                } else {
+                    matchesPackage = false
+                }
+                if matchesPackage && packageHasUnmergedBackup(entry.url) { return true }
+            } else if entry.isRegular && !hasKeptTap && audioEndings.contains(ext) {
+                if name.hasPrefix(backupPrefix + ".") || name.hasPrefix(backupPrefix + " (") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// `leftovers()`, or nil when the folder cannot be listed: it is gone, it is no folder, or reading it is not
+    /// allowed. Then nothing is known about what it holds.
+    func leftoversIfReadable() -> [Leftover]? {
+        return scan()?.leftovers
     }
 
     /// Tap-spans files (`<prefix>….tap-alive.txt`, `<prefix>….call-alive.txt`) in `directory` that have no
-    /// unfinished recording or mix left beside them.
-    func orphanedSpans() -> [URL] {
-        let folder = URL(fileURLWithPath: directory, isDirectory: true)
-        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
-        let activeBases = Set((leftoversIfReadable() ?? []).map { leftover -> String in
-            let base = RecordingFolders.standard(leftover.base)
-            for suffix in [RecordingFileStore.backupSuffix, RecordingFileStore.callSuffix] where base.hasSuffix(suffix) {
-                return String(base.dropLast(suffix.count))
-            }
-            return base
-        })
-        let endings = [".\(RecordingFileStore.tapSpansEnding)", ".\(RecordingFileStore.callSpansEnding)"]
-        return files.filter { url in
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return false }
-            let name = url.lastPathComponent
-            guard !prefix.isEmpty, name.hasPrefix(prefix) else { return false }
-            guard let matched = endings.first(where: { name.hasSuffix($0) }), name.count > prefix.count + matched.count else { return false }
-            let base = RecordingFolders.standard(String(url.path.dropLast(matched.count)))
-            return !activeBases.contains(base)
-        }
+    /// unfinished recording, mix, or unmerged system-audio backup left beside them.
+    func orphanedSpans(excluding protectedBases: Set<String> = []) -> [URL] {
+        return scan(excluding: protectedBases)?.orphanedSpans ?? []
     }
 
     // MARK: - Disk guard

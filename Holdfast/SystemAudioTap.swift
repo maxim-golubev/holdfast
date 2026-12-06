@@ -56,9 +56,8 @@ protocol TapHardware {
     func destroyIOProc(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) -> OSStatus
     func destroyAggregateDevice(_ device: AudioObjectID) -> OSStatus
     func destroyTap(_ tap: AudioObjectID) -> OSStatus
-    /// Calls `changed` on `queue` (or synchronously on Core Audio's listener thread when `queue` is nil) when one of
-    /// `selectors` of `object` changes; nil when it cannot be watched
-    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue?, _ changed: @escaping () -> Void) -> TapListener?
+    /// Calls `changed` asynchronously on `queue` when one of `selectors` of `object` changes; nil when it cannot be watched
+    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue, _ changed: @escaping () -> Void) -> TapListener?
     func unwatch(_ listener: TapListener)
     /// The audio process objects of `avconferenced`, the system process that plays FaceTime calls and phone calls
     /// taken on the Mac; empty while it has none (a process gets one when it uses audio)
@@ -208,6 +207,7 @@ final class SystemAudioTap: SystemAudioTapping {
     private let tap: AudioObjectID
     private let aggregate: AudioObjectID
     private let proc: AudioDeviceIOProcID
+    private let gate: Gate
     private var listeners = [TapListener]()
     private var stopped = false
 
@@ -295,12 +295,14 @@ final class SystemAudioTap: SystemAudioTapping {
         self.tap = tap.id
         self.aggregate = aggregate
         self.proc = proc
+        self.gate = gate
         // Only a real change is passed on: a notification that changed nothing must not rebuild the tap, which would
         // notify again. Use `format.mSampleRate` (not a post-start re-read) so a rate change during `startDevice` is
-        // always caught, check alive status on both `aggregate` and `clockDevice`, and close `gate` synchronously inside
-        // Core Audio's listener callback before `outputChanged` hops to `control`.
+        // always caught, check alive status on both `aggregate` and `clockDevice`, and run all Core Audio HAL queries
+        // on `queue` (never re-entrantly inside Core Audio's HAL notification thread).
         let aggregateRate = format.mSampleRate
         let changed = {
+            guard gate.isOpen else { return }
             let rateChanged = { (device: AudioObjectID, built: Double?) -> Bool in
                 guard let now = hardware.nominalSampleRate(device), let built else { return false }
                 return now != built
@@ -312,7 +314,7 @@ final class SystemAudioTap: SystemAudioTapping {
             }
         }
         let selectors = [kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyDeviceIsAlive]
-        listeners = ([aggregate] + (clockDevice.map { [$0.id] } ?? [])).compactMap { hardware.watch($0, selectors, queue: nil, changed) }
+        listeners = ([aggregate] + (clockDevice.map { [$0.id] } ?? [])).compactMap { hardware.watch($0, selectors, queue: queue, changed) }
         // Catch any sample-rate change or device death that happened between building `format` and installing listeners
         changed()
     }
@@ -353,6 +355,7 @@ final class SystemAudioTap: SystemAudioTapping {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        gate.close()
         listeners.forEach { hardware.unwatch($0) }
         listeners = []
         let steps: [(String, () -> OSStatus)] = [
@@ -513,7 +516,9 @@ final class SystemAudioConverter {
     /// Whether buffers in `format` go on as they are
     static func isDelivered(as format: AudioStreamBasicDescription) -> Bool {
         return format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate == sampleRate && format.mChannelsPerFrame == 2
-            && format.mBitsPerChannel == 32 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mBitsPerChannel == 32 && format.mBytesPerFrame == 4
+            && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
             && format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
     }
 
@@ -521,7 +526,9 @@ final class SystemAudioConverter {
     /// deinterleaved directly without `AVAudioConverter`.
     static func isInterleaved48kStereoFloat(_ format: AudioStreamBasicDescription) -> Bool {
         return format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate == sampleRate && format.mChannelsPerFrame == 2
-            && format.mBitsPerChannel == 32 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mBitsPerChannel == 32 && format.mBytesPerFrame == 8
+            && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
             && format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
     }
 
@@ -913,9 +920,9 @@ struct CoreAudioTapHardware: TapHardware {
     private final class ListenerTable: @unchecked Sendable {
         private let lock = NSLock()
         private var next: UInt = 1
-        private var entries = [UInt: (queue: DispatchQueue?, changed: () -> Void)]()
+        private var entries = [UInt: (queue: DispatchQueue, changed: () -> Void)]()
 
-        func add(queue: DispatchQueue?, _ changed: @escaping () -> Void) -> UInt {
+        func add(queue: DispatchQueue, _ changed: @escaping () -> Void) -> UInt {
             lock.lock(); defer { lock.unlock() }
             let token = next
             next += 1
@@ -928,17 +935,13 @@ struct CoreAudioTapHardware: TapHardware {
             entries[token] = nil
         }
 
-        /// Passes the change on to the queue the listener was installed with, or synchronously when `queue` is nil
+        /// Passes the change asynchronously onto the queue the listener was installed with
         func notify(_ token: UInt) {
             lock.lock()
             let entry = entries[token]
             lock.unlock()
             guard let entry else { return }
-            if let queue = entry.queue {
-                queue.async(execute: entry.changed)
-            } else {
-                entry.changed()
-            }
+            entry.queue.async(execute: entry.changed)
         }
     }
 
@@ -950,7 +953,7 @@ struct CoreAudioTapHardware: TapHardware {
         return noErr
     }
 
-    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue?, _ changed: @escaping () -> Void) -> TapListener? {
+    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue, _ changed: @escaping () -> Void) -> TapListener? {
         let token = CoreAudioTapHardware.listeners.add(queue: queue, changed)
         var addresses = [AudioObjectPropertyAddress]()
         for selector in selectors {

@@ -5,8 +5,6 @@
 
 import AppKit
 import AVFoundation
-import Darwin
-import LAME
 import SwiftUI
 
 /// What is done with a recording once its capture has stopped and its inputs are finished: closing the file, the
@@ -88,19 +86,53 @@ enum RecordingSaver {
             } else {
                 // Merge system audio while still under the temporary `.recording.` path so a kill mid-merge leaves
                 // leftovers that launch recovery finds and finishes.
-                await mergeSystemAudio(recording, at: recording.rawURL)
-                let (kept, renameNote) = keepClosed(written: recording.rawURL, target: recording.closedURL, base: recording.base)
-                if recording.micAudioURL == nil, let written = recording.backupAudioURL, let closedBackup = recording.backupClosedURL,
-                   FileManager.default.fileExists(atPath: written.path) {
-                    _ = keepClosed(written: written, target: closedBackup, base: recording.base + RecordingFileStore.backupSuffix)
+                let mergeResult = await mergeSystemAudio(recording, at: recording.rawURL)
+                let workerStillRunning: Bool
+                let mergeFailure: (reason: String, backup: URL)?
+                switch mergeResult {
+                case .merged:
+                    workerStillRunning = false
+                    mergeFailure = nil
+                case .failed(let reason, let currentBackup, let stillRunning):
+                    removeSpans = false
+                    workerStillRunning = stillRunning
+                    mergeFailure = (reason, currentBackup)
                 }
-                if recording.micAudioURL == nil, let written = recording.callAudioURL, let closedCall = recording.callClosedURL,
-                   FileManager.default.fileExists(atPath: written.path) {
-                    _ = keepClosed(written: written, target: closedCall, base: recording.base + RecordingFileStore.callSuffix)
+                var reportedBackup = mergeFailure?.backup
+                if workerStillRunning {
+                    // Worker did not unwind before drain timeout: leave `.recording.` paths untouched for launch
+                    // recovery rather than renaming, converting, or presenting open temporary files.
+                    let early = earlyReason.map { $0 + " " } ?? ""
+                    let reason = mergeFailure?.reason ?? "Merging system audio timed out."
+                    let backupNote = reportedBackup.map { " " + String(format: "Its backup is at: %@", $0.path) } ?? ""
+                    let body = early + String(format: "The system audio from the process tap and from its backup could not be merged: %@", reason)
+                        + " " + keptNote(recording.rawURL, "The recording was left in place for recovery on the next launch: %@") + backupNote
+                    report(earlyReason == nil ? "System Audio Not Merged" : "Recording Stopped Early", of: recording, body)
+                } else {
+                    let (kept, renameNote) = keepClosed(written: recording.rawURL, target: recording.closedURL, base: recording.base)
+                    if recording.micAudioURL != nil, let closedBackup = recording.backupClosedURL {
+                        reportedBackup = kept.appendingPathComponent(closedBackup.lastPathComponent)
+                    }
+                    if recording.micAudioURL == nil, let written = recording.backupAudioURL, let closedBackup = recording.backupClosedURL,
+                       FileManager.default.fileExists(atPath: written.path) {
+                        reportedBackup = keepClosed(written: written, target: closedBackup, base: recording.base + RecordingFileStore.backupSuffix).url
+                    }
+                    if recording.micAudioURL == nil, let written = recording.callAudioURL, let closedCall = recording.callClosedURL,
+                       FileManager.default.fileExists(atPath: written.path) {
+                        _ = keepClosed(written: written, target: closedCall, base: recording.base + RecordingFileStore.callSuffix)
+                    }
+                    if let renameNote { RecLog.write(renameNote) }
+                    if let mergeFailure, let backupPath = reportedBackup?.path {
+                        report("System Audio Not Merged", of: recording, String(format: systemAudioNotMerged, mergeFailure.reason, backupPath))
+                    }
+                    await finishAudioRecording(recording, at: kept, earlyReason: earlyReason, note: renameNote)
                 }
-                if let renameNote { RecLog.write(renameNote) }
-                await finishAudioRecording(recording, at: kept, earlyReason: earlyReason, note: renameNote)
             }
+        }
+        // Keep spans if the raw file is still under `.recording.` (rename failed) so launch recovery still has them
+        if recording.rawURL.deletingPathExtension().pathExtension == RecordingFileStore.rawMarker,
+           FileManager.default.fileExists(atPath: recording.rawURL.path) {
+            removeSpans = false
         }
         // The final files are written: the taps' spans have served
         if removeSpans {
@@ -156,7 +188,9 @@ enum RecordingSaver {
         let final = recording.finalURL
         let early = earlyReason.map { $0 + " " } ?? ""
         var failure: String?
+        var publishedURL: URL?
         var ownsMixFile = false
+        var workerStillRunning = false
         // The mix writes a second file of about the same size next to the recording. On a nearly full disk the
         // recording is kept as it is rather than put at risk.
         if !RecordingFileStore.hasRoomForCopy(of: raw) {
@@ -174,17 +208,19 @@ enum RecordingSaver {
                                                         levelVoices: recording.levelVoices) { fraction in
                     DispatchQueue.main.async { session.mixProgressed(fraction) }
                 }
-                try await RecordingMixer.verify(source: raw, output: mixURL, plan: plan)
-                // A rename within the folder: the final name appears with the complete file or not at all
-                try FileManager.default.moveItem(at: mixURL, to: final)
+                try await RecordingMixer.verify(source: raw, output: mixURL, plan: plan,
+                                                onAbandonedExit: { try? FileManager.default.removeItem(at: mixURL) })
+                // Rename within the folder, falling back to a numbered free name if `final` was taken during the mix
+                publishedURL = try RecordingFileStore.publishFree(mixURL, base: recording.base, label: nil, ending: final.pathExtension)
             } catch {
-                print("Failed to mix the audio tracks: \(error)")
+                RecLog.write("Failed to mix the audio tracks: \(error)")
+                workerStillRunning = (error as? RecordingMixer.StallError)?.drained == false
                 failure = error.localizedDescription
             }
         }
         if let failure = failure {
             // What the mix wrote is incomplete or not to be trusted, and the recording has everything
-            if ownsMixFile { try? FileManager.default.removeItem(at: mixURL) }
+            if ownsMixFile && !workerStillRunning { try? FileManager.default.removeItem(at: mixURL) }
             let kept = RecordingFileStore.keep(written: raw, as: unmixedURL)
             guard FileManager.default.fileExists(atPath: kept.path) else {
                 // Not a place to claim the recording is: the writer kept writing through its open file, wherever that went
@@ -197,7 +233,8 @@ enum RecordingSaver {
             if recording.showPreview { showPreview(url: kept, image: frame) }
             return
         }
-        print("Mixed recording saved to \(final.path)")
+        let published = publishedURL ?? final
+        RecLog.write("Mixed recording saved to \(published.path)")
         var leftover: URL?
         if recording.keepUnmixed {
             let kept = RecordingFileStore.keep(written: raw, as: unmixedURL)
@@ -206,26 +243,33 @@ enum RecordingSaver {
             do {
                 try FileManager.default.removeItem(at: raw)
             } catch {
-                print("Failed to remove the unmixed recording: \(error.localizedDescription)")
+                RecLog.write("Failed to remove the unmixed recording: \(error.localizedDescription)")
                 leftover = RecordingFileStore.keep(written: raw, as: unmixedURL)
             }
         }
         // Said in the one notification of the saved recording, when there is one, and in the log
         let note = leftover.map { String(format: "Its unmixed copy could not be renamed or removed and is still at: %@", $0.path) }
         if let note { RecLog.write(note) }
-        present(final, image: frame, recording: recording, earlyReason: earlyReason, note: note)
+        present(published, image: frame, recording: recording, earlyReason: earlyReason, note: note)
+    }
+
+    private static let systemAudioNotMerged = "The system audio from the process tap and from its backup could not be merged: %@ The recording keeps the system audio of the process tap; what screen capture recorded as its backup is next to it: %@"
+
+    private enum SystemAudioMergeResult {
+        case merged
+        case failed(reason: String, currentBackup: URL, workerStillRunning: Bool)
     }
 
     /// The system audio of a sound-only recording made with the process tap, which has two files once it is closed
-    /// (`kept`: the file, or the package): the tap's and the backup's. They are merged into one, stretch by stretch
+    /// (`location`: the file, or the package): the tap's and the backup's. They are merged into one, stretch by stretch
     /// from the source the tap's spans and the sound say (`RecordingMixer.mergeSystemAudio`), written under a
     /// staging name and checked, and only then does it take the tap's file's name; the two files are kept beside it
     /// with "Keep the Unmixed Recording" (in the package `sys-tap` and `sys-backup`, else "(system audio tap)" and
-    /// "(system audio backup)"), deleted otherwise. A merge that fails leaves the files as they are, the tap's as
-    /// the recording's system audio, and is reported.
-    private static func mergeSystemAudio(_ recording: RecordingContext, at location: URL) async {
+    /// "(system audio backup)"), deleted otherwise. Returns `.failed` if merging fails so the caller can close/rename
+    /// files first (unless the worker did not drain) and alert the actual final backup path on disk.
+    private static func mergeSystemAudio(_ recording: RecordingContext, at location: URL) async -> SystemAudioMergeResult {
         guard recording.systemAudioBackup, let written = recording.systemAudioURL, let backupClosed = recording.backupClosedURL,
-              let tapKept = recording.tapKeptURL else { return }
+              let tapKept = recording.tapKeptURL else { return .merged }
         let inPackage = recording.micAudioURL != nil
         // Operate at `location` (still `.recording.`) so a kill mid-merge stays visible to launch recovery
         let tap = inPackage ? location.appendingPathComponent(written.lastPathComponent) : location
@@ -241,36 +285,34 @@ enum RecordingSaver {
         }
         guard FileManager.default.fileExists(atPath: tap.path), FileManager.default.fileExists(atPath: backup.path) else {
             RecLog.write("System audio: the tap's or the backup's file is missing, nothing to merge")
-            return
+            return .merged
         }
         let staged = inPackage ? RecordingFileStore.stagingURL(for: tap) : RecordingFileStore.stagingURL(for: recording.closedURL ?? tap)
         let spans = recording.tapSpansURL.flatMap { TapSpans.read($0) }
         let settings = recording.audioSettings
-        let notMerged = "The system audio from the process tap and from its backup could not be merged: %@ The recording keeps the system audio of the process tap; what screen capture recorded as its backup is next to it: %@"
         // Before anything is written, and apart from what follows: a file in the way is not this merge's to remove
         do {
             try RecordingFileStore.checkFree(staging: staged)
         } catch {
-            report("System Audio Not Merged", of: recording, String(format: notMerged, error.localizedDescription, backup.path))
-            return
+            return .failed(reason: error.localizedDescription, currentBackup: backup, workerStillRunning: false)
         }
         do {
             guard RecordingFileStore.hasRoomForCopy(of: tap) else { throw RecordingError(DiskSpace.noRoom(to: "merge the system audio")) }
-            let mergeSettings = SettingsBox(settings)
+            let mergeSettings = RecordingMixer.SendableBox(settings)
             let callURL = call
-            try await RecordingMixer.runWithWatchdog(stallMessage: String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(RecordingMixer.stallLimit))) { watchdog in
+            try await RecordingMixer.runWithWatchdog(
+                stallMessage: String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(RecordingMixer.stallLimit)),
+                onAbandonedExit: { try? FileManager.default.removeItem(at: staged) }
+            ) { watchdog in
                 _ = try RecordingMixer.mergeSystemAudio(tap: tap, backup: backup, call: callURL, spans: spans, to: staged, settings: mergeSettings.value, watchdog: watchdog)
             }
             try RecordingFileStore.adoptMergedSystemAudio(merged: staged, tap: tap, keptTap: keptTap, backup: backup, call: call, keepSources: recording.keepUnmixed)
+            return .merged
         } catch {
-            try? FileManager.default.removeItem(at: staged)
-            report("System Audio Not Merged", of: recording, String(format: notMerged, error.localizedDescription, backup.path))
+            let workerStillRunning = (error as? RecordingMixer.StallError)?.drained == false
+            if !workerStillRunning { try? FileManager.default.removeItem(at: staged) }
+            return .failed(reason: error.localizedDescription, currentBackup: backup, workerStillRunning: workerStillRunning)
         }
-    }
-
-    private struct SettingsBox: @unchecked Sendable {
-        let value: [String: Any]
-        init(_ value: [String: Any]) { self.value = value }
     }
 
     /// What follows an audio-only recording once its files are closed and `file` (the audio file or the package) has
@@ -323,8 +365,7 @@ enum RecordingSaver {
             let body = reason + " " + String(format: "The recording up to that point is saved as: %@", url.path) + (note.map { " " + $0 } ?? "")
             report("Recording Stopped Early", of: recording, body)
         }
-        if recording.showPreview, let image {
-            showPreview(url: url, image: image)
+        if recording.showPreview, let image, showPreview(url: url, image: image) {
             if let note, earlyReason == nil {
                 let body = String(format: "File saved to: %@", url.path) + " " + note
                 UserNotice.showNotification(.finished, title: "Recording Completed", body: body, id: "holdfast.completed.\(UUID().uuidString)")
@@ -353,9 +394,10 @@ enum RecordingSaver {
 
     /// Shows the floating preview for a finished recording, in place of the one before. `image` is that recording's
     /// first frame or an icon. Each preview has a window of its own: what an earlier one has scheduled (closing
-    /// itself after a few seconds) must not reach a later one.
-    static func showPreview(url: URL, image: NSImage?) {
-        guard let previewImage = image, let screen = ScreenContent.getScreenWithMouse() else { return }
+    /// itself after a few seconds) must not reach a later one. Returns false if no preview could be shown.
+    @discardableResult
+    static func showPreview(url: URL, image: NSImage?) -> Bool {
+        guard let previewImage = image, let screen = ScreenContent.getScreenWithMouse() ?? NSScreen.main else { return false }
         for window in NSApp.windows(.preview) { window.close() }
         // As large as the view asks for (the picture, the file name, where it was saved and Done), at the bottom right
         let content = FirstClickHostingView(rootView: PreviewView(frame: previewImage, fileURL: url))
@@ -374,7 +416,9 @@ enum RecordingSaver {
         window.isReleasedWhenClosed = false
         window.backgroundColor = .clear
         window.contentView = content
+        ScreenSharingPrivacy.apply(to: window)
         window.orderFrontRegardless()
+        return true
     }
 
     /// Mixes the two files of the .qma `package`, at the volumes its `info` gives, into `output`: an audio file of the
@@ -399,15 +443,19 @@ enum RecordingSaver {
         let settings = MovieWriter.audioSettings(format: info.encoder, quality: audioQuality, videoFormat: nil)
         do {
             try await RecordingMixer.mixPackage(system: info.systemAudio(in: package), microphone: info.microphone(in: package),
-                                                volumes: (info.sysVol, info.micVol), levelVoices: levelVoices, to: mixed, settings: settings)
+                                                volumes: (info.sysVol, info.micVol), levelVoices: levelVoices, to: mixed, settings: settings,
+                                                onAbandonedExit: { try? FileManager.default.removeItem(at: mixed) })
             if saveAsMP3 {
-                try await convertToMP3(mixed, to: output, bitrate: audioQuality, replacing: replacing)
+                try await convertToMP3(mixed, to: output, bitrate: audioQuality, replacing: replacing,
+                                       onAbandonedExit: { try? FileManager.default.removeItem(at: mixed) })
                 try? FileManager.default.removeItem(at: mixed)
             } else {
                 try RecordingFileStore.publish(mixed, as: output, replacing: replacing)
             }
         } catch {
-            try? FileManager.default.removeItem(at: mixed)
+            if (error as? RecordingMixer.StallError)?.drained != false {
+                try? FileManager.default.removeItem(at: mixed)
+            }
             throw error
         }
     }
@@ -416,163 +464,30 @@ enum RecordingSaver {
     /// staging name (`RecordingFileStore.stagingURL`) and gets `output` only once it opens and is as long as
     /// `source`; otherwise this throws and leaves nothing. A file at `output` is replaced only when `replacing` (a
     /// name confirmed in the save panel). `source` is only read.
-    nonisolated static func convertToMP3(_ source: URL, to output: URL, bitrate: Int, replacing: Bool = false) async throws {
+    nonisolated static func convertToMP3(_ source: URL, to output: URL, bitrate: Int, replacing: Bool = false,
+                                         onAbandonedExit: (@Sendable () -> Void)? = nil) async throws {
         guard RecordingFileStore.hasRoomForCopy(of: source, in: output.deletingLastPathComponent()) else {
             throw RecordingError(DiskSpace.noRoom(to: "convert the recording to MP3"))
         }
         let staged = RecordingFileStore.stagingURL(for: output)
         try RecordingFileStore.checkFree(staging: staged)
         do {
-            try await RecordingMixer.runWithWatchdog(stallMessage: String(format: "Converting to MP3 made no progress for %d seconds and was given up.", Int(RecordingMixer.stallLimit))) { watchdog in
-                try encodeToMP3(source: source, destination: staged, bitrate: bitrate, watchdog: watchdog)
+            try await RecordingMixer.runWithWatchdog(
+                stallMessage: String(format: "Converting to MP3 made no progress for %d seconds and was given up.", Int(RecordingMixer.stallLimit)),
+                onAbandonedExit: {
+                    try? FileManager.default.removeItem(at: staged)
+                    onAbandonedExit?()
+                }
+            ) { watchdog in
+                try RecordingMixer.encodeToMP3(source: source, destination: staged, bitrate: bitrate, watchdog: watchdog)
                 try RecordingMixer.verifyConversion(source: source, output: staged)
             }
             try RecordingFileStore.publish(staged, as: output, replacing: replacing)
         } catch {
-            try? FileManager.default.removeItem(at: staged)
+            if (error as? RecordingMixer.StallError)?.drained != false {
+                try? FileManager.default.removeItem(at: staged)
+            }
             throw error
-        }
-    }
-
-    /// Encodes `source` to MP3 at `bitrate` kbit/s into `destination` via LAME directly. Breaks cleanly on EOF
-    /// (`frameLength == 0`), always flushes LAME's tail, validates every LAME return code and every POSIX `write`,
-    /// and updates `watchdog` on every chunk.
-    private nonisolated static func encodeToMP3(source: URL, destination: URL, bitrate: Int, watchdog: RecordingMixer.StallWatchdog) throws {
-        let sourceFile = try AVAudioFile(forReading: source)
-        let format = sourceFile.processingFormat
-        let channels = Int(format.channelCount)
-        guard channels == 1 || channels == 2, format.sampleRate > 0 else {
-            throw RecordingError("Unsupported audio format for MP3 conversion.")
-        }
-        guard let lame = lame_init() else {
-            throw RecordingError("Could not initialize the MP3 encoder.")
-        }
-        defer { lame_close(lame) }
-
-        lame_set_in_samplerate(lame, Int32(format.sampleRate.rounded()))
-        lame_set_out_samplerate(lame, 48000)
-        lame_set_quality(lame, 2)
-        lame_set_num_channels(lame, Int32(channels))
-        lame_set_brate(lame, Int32(bitrate))
-        guard lame_init_params(lame) >= 0 else {
-            throw RecordingError("Could not configure the MP3 encoder.")
-        }
-
-        let frameCount: AVAudioFrameCount = 8192
-        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
-            throw RecordingError("Could not allocate an audio buffer for MP3 conversion.")
-        }
-        // LAME worst-case output size: 1.25 * out_samples + 7200 (accounting for upsampling to 48 kHz)
-        let outFrames = ceil(Double(frameCount) * max(1.0, 48000.0 / format.sampleRate))
-        let mp3Capacity = Int(outFrames * 1.25) + 7200
-        var mp3Buffer = [UInt8](repeating: 0, count: mp3Capacity)
-
-        let fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        var closed = false
-        defer { if !closed { _ = Darwin.close(fd) } }
-
-        func writeAll(_ bytes: UnsafePointer<UInt8>, count: Int) throws {
-            var written = 0
-            while written < count {
-                let result = Darwin.write(fd, bytes.advanced(by: written), count - written)
-                if result < 0 {
-                    if errno == EINTR { continue }
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-                if result == 0 {
-                    throw RecordingError("The MP3 file could not be written completely.")
-                }
-                written += result
-            }
-        }
-
-        while sourceFile.framePosition < sourceFile.length {
-            if watchdog.didStall {
-                throw RecordingError(String(format: "Converting to MP3 made no progress for %d seconds and was given up.", Int(RecordingMixer.stallLimit)))
-            }
-            let remaining = sourceFile.length - sourceFile.framePosition
-            let toRead = AVAudioFrameCount(min(AVAudioFramePosition(frameCount), remaining))
-            guard toRead > 0 else { break }
-            pcmBuffer.frameLength = 0
-            do {
-                try sourceFile.read(into: pcmBuffer, frameCount: toRead)
-            } catch {
-                // Compressed decoders (AAC/Opus/FLAC) can hit actual EOF slightly before `sourceFile.length`,
-                // throwing `nilError` from `AVAudioFile.read`; treat EOF cleanly once audio has been decoded.
-                if sourceFile.framePosition > 0 && pcmBuffer.frameLength == 0 { break }
-                throw error
-            }
-            let readFrames = pcmBuffer.frameLength
-            if readFrames == 0 { break }
-
-            let encoded: Int32 = try mp3Buffer.withUnsafeMutableBufferPointer { out in
-                guard let outBase = out.baseAddress else {
-                    throw RecordingError("Could not access the MP3 output buffer.")
-                }
-                let nsamples = Int32(readFrames)
-                let outSize = Int32(out.count)
-                if let floatData = pcmBuffer.floatChannelData {
-                    if format.isInterleaved && channels == 2 {
-                        return lame_encode_buffer_interleaved_ieee_float(lame, floatData[0], nsamples, outBase, outSize)
-                    } else {
-                        let left = floatData[0]
-                        let right = channels >= 2 ? floatData[1] : floatData[0]
-                        return lame_encode_buffer_ieee_float(lame, left, right, nsamples, outBase, outSize)
-                    }
-                } else if let int16Data = pcmBuffer.int16ChannelData {
-                    if format.isInterleaved && channels == 2 {
-                        return lame_encode_buffer_interleaved(lame, int16Data[0], nsamples, outBase, outSize)
-                    } else {
-                        let left = int16Data[0]
-                        let right = channels >= 2 ? int16Data[1] : int16Data[0]
-                        return lame_encode_buffer(lame, left, right, nsamples, outBase, outSize)
-                    }
-                } else if let int32Data = pcmBuffer.int32ChannelData {
-                    if format.isInterleaved && channels == 2 {
-                        return lame_encode_buffer_interleaved_int(lame, int32Data[0], nsamples, outBase, outSize)
-                    } else {
-                        let left = int32Data[0]
-                        let right = channels >= 2 ? int32Data[1] : int32Data[0]
-                        return lame_encode_buffer_int(lame, left, right, nsamples, outBase, outSize)
-                    }
-                } else {
-                    throw RecordingError("Unsupported PCM buffer format for MP3 conversion.")
-                }
-            }
-            guard encoded >= 0 else {
-                throw RecordingError("The MP3 encoder failed (error \(encoded)).")
-            }
-            if encoded > 0 {
-                try mp3Buffer.withUnsafeBufferPointer { out in
-                    guard let base = out.baseAddress else { throw RecordingError("Could not access the MP3 output buffer.") }
-                    try writeAll(base, count: Int(encoded))
-                }
-            }
-            watchdog.noteProgress()
-        }
-
-        let flushed: Int32 = try mp3Buffer.withUnsafeMutableBufferPointer { out in
-            guard let outBase = out.baseAddress else {
-                throw RecordingError("Could not access the MP3 output buffer.")
-            }
-            return lame_encode_flush(lame, outBase, Int32(out.count))
-        }
-        guard flushed >= 0 else {
-            throw RecordingError("The MP3 encoder failed while flushing (error \(flushed)).")
-        }
-        if flushed > 0 {
-            try mp3Buffer.withUnsafeBufferPointer { out in
-                guard let base = out.baseAddress else { throw RecordingError("Could not access the MP3 output buffer.") }
-                try writeAll(base, count: Int(flushed))
-            }
-        }
-
-        closed = true
-        if Darwin.close(fd) != 0 {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 }

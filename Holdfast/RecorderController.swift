@@ -52,9 +52,7 @@ enum StartRefusal {
 /// nothing asked of the recorder from then on reaches it.
 @MainActor
 final class RecorderController {
-    /// The default sample queue (used by callers/tests that pass one). When `makeQueue` is provided, each
-    /// `RecordingSession` gets its own serial queue so one session's `finish()` never stalls the next.
-    let queue: DispatchQueue
+    /// Creates the serial sample queue for each new `RecordingSession`, so one session's `finish()` never stalls the next.
     private let makeQueue: () -> DispatchQueue
     let environment: RecorderEnvironment
     let recovery = RecordingRecovery()
@@ -75,15 +73,16 @@ final class RecorderController {
     private(set) var exportsRunning = 0
     private var exportHandlers = [() -> Void]()
 
-    init(queue: DispatchQueue = DispatchQueue(label: "Holdfast.samples"),
-         makeQueue: (() -> DispatchQueue)? = nil,
-         environment: RecorderEnvironment) {
-        self.queue = queue
-        self.makeQueue = makeQueue ?? { queue }
+    init(makeQueue: @escaping () -> DispatchQueue, environment: RecorderEnvironment) {
+        self.makeQueue = makeQueue
         self.environment = environment
         recovery.runningChanged = { [unowned self] in environment.statusChanged(self) }
         recovery.progressChanged = { [unowned self] in environment.statusChanged(self) }
         recovery.report = environment.report
+    }
+
+    convenience init(queue: DispatchQueue = DispatchQueue(label: "Holdfast.samples"), environment: RecorderEnvironment) {
+        self.init(makeQueue: { queue }, environment: environment)
     }
 
     deinit {
@@ -146,7 +145,10 @@ final class RecorderController {
 
     /// Marks the start of macOS permission dialogs so overlapping starts and quits cannot race them
     func beginPermissionRequest() -> Bool {
-        guard canStart() else { return false }
+        guard canStart() else {
+            if session == nil && !requestingPermissions { environment.startAbandoned() }
+            return false
+        }
         requestingPermissions = true
         return true
     }
@@ -178,9 +180,9 @@ final class RecorderController {
     /// `autoStop` (minutes, 0 for none) belongs to the recording being started, like everything else in the session.
     func begin(_ streamType: StreamType, autoStop: Int = 0) -> RecordingSession? {
         guard canStart() else {
-            // A selector's dashed frame must not stay behind. While a recording is starting or running the frame
-            // on screen may be that recording's, so it is left alone.
-            if session == nil { environment.startAbandoned() }
+            // A selector's dashed frame must not stay behind. While a recording is starting or running (or
+            // waiting on permission dialogs) the frame on screen may belong to that start, so it is left alone.
+            if session == nil && !requestingPermissions { environment.startAbandoned() }
             return nil
         }
         let session = RecordingSession(streamType: streamType, autoStop: autoStop, queue: makeQueue(), environment: environment,

@@ -151,7 +151,7 @@ final class LiveRig {
         expectEqual(tracks.video.count, 1, "one video track in \(final.lastPathComponent)")
         expectEqual(tracks.audio.count, 1, "one audio track in \(final.lastPathComponent)")
         expectClose(tracks.audio.first?.end ?? 0, seconds, within: 0.15, "the whole recording is in \(final.lastPathComponent)")
-        let strengths = try toneStrengths(final, frequencies: [take.frequency] + others)
+        let strengths = try await toneStrengths(final, frequencies: [take.frequency] + others)
         func mean(_ values: [Float]) -> Float { values.isEmpty ? 0 : values.reduce(0, +) / Float(values.count) }
         // Without the first and the last tenth of a second, where the encoder fades
         let levels = strengths.map { mean(Array($0.dropFirst(10).dropLast(10))) }

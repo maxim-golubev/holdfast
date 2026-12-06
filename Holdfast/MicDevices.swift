@@ -78,29 +78,25 @@ enum MicSelection {
 
 /// Follows the audio input devices while a recording has a microphone track: when the system default input changes
 /// (recording the default microphone) or the chosen device disappears or comes back, the stream is told to capture
-/// from the device that should be used now. Main thread only.
+/// from the device that should be used now. Main thread only; per-recording switching state lives on each
+/// `CaptureSource`'s `MicSwitchController`.
 enum MicDevices {
     private static var watching = false
-    /// The check that is waiting. It belongs to no recording: a device change is also followed when it arrives just
-    /// before the capture exists, and the check then finds the recording that has started in the meantime.
-    private static var pending: DispatchWorkItem?
-    /// How often a switch the stream refused is tried again before the next device change
-    private static var retriesLeft = 0
-    /// Serializes `SCStream.updateConfiguration` calls so overlapping switches never race or leak `RawMic`s
-    private static var inFlight = false
-    /// Set when a device change or retry arrives while an `applyConfiguration` call is already in flight
-    private static var needsFollowUp = false
-    private static var followUpAnnounce = false
+    /// Host uptime when the last Core Audio device-change notification fired, so a recording entering `.recording`
+    /// right after a device event still gets a settle re-check without cross-recording timer bleed.
+    private static var lastNotificationUptime: UInt64 = 0
+    /// Background utility queue for Core Audio mute-property polling so `coreaudiod` stalls never block the main thread.
+    fileprivate static let muteCheckQueue = DispatchQueue(label: "Holdfast.micMuteCheck", qos: .utility)
 
     /// The capture of the recording in progress (only while actively `.recording`, never while `.starting`)
-    private static func currentCapture() -> CaptureSource? {
+    fileprivate static func currentCapture() -> CaptureSource? {
         return MainActor.assumeIsolated {
             guard let session = RecorderController.shared.session, session.state == .recording else { return nil }
             return session.capture as? CaptureSource
         }
     }
 
-    private static func isRecordingPaused() -> Bool {
+    fileprivate static func isRecordingPaused() -> Bool {
         return MainActor.assumeIsolated { RecorderController.shared.session?.isPaused ?? false }
     }
 
@@ -144,9 +140,8 @@ enum MicDevices {
         for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices] {
             var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
             let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main) { _, _ in
-                // A device change comes as a burst of notifications, and the device list lags a little behind them
-                retriesLeft = 3
-                schedule(after: 0.7, announce: true)
+                lastNotificationUptime = DispatchTime.now().uptimeNanoseconds
+                currentCapture()?.micSwitch.devicesChanged()
             }
             if status != noErr { RecLog.write("Microphone devices cannot be watched (selector \(selector), error \(status)): a device change will not reach a recording") }
         }
@@ -154,197 +149,274 @@ enum MicDevices {
 
     /// A recording with a microphone has entered `recording`. What its capture was set up with at the start
     /// (`prepareMicCapture`) is checked against the devices now, so a change while it was starting is followed even
-    /// when no listener's check falls after it. A check that is waiting already finds this recording by itself.
+    /// when no listener's check falls after it.
     static func recordingStarted() {
-        guard pending == nil else { return }
-        retriesLeft = 3
+        guard let capture = currentCapture(), capture.recordsMic else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let recentChange = lastNotificationUptime > 0 && now > lastNotificationUptime
+            && Double(now - lastNotificationUptime) / 1e9 < 0.7
+        capture.micSwitch.recordingStarted(recentDeviceChange: recentChange)
+    }
+}
+
+/// Per-recording microphone switch and `RawMic` watchdog controller owned by a single `CaptureSource`.
+/// Main thread only (except the background Core Audio mute poll timer on `MicDevices.muteCheckQueue`).
+final class MicSwitchController {
+    private weak var capture: CaptureSource?
+    private var state: MicSwitchState
+    private var pendingWork: DispatchWorkItem?
+    /// A newly created `RawMic` kept alive across its settle retry so `replayd` sees the same aggregate UID.
+    private var pendingRawMic: RawMic?
+    private var watchdog: DispatchSourceTimer?
+    private var watchdogToken: UInt64 = 0
+    private var needsPostStartRecheck = false
+    private var stopped = false
+
+    init(selection: String, activeDeviceID: String?, currentCaptureDeviceID: String?, unavailableAnnounced: Bool) {
+        self.state = MicSwitchState(selection: selection,
+                                    activeDeviceID: activeDeviceID,
+                                    currentCaptureDeviceID: currentCaptureDeviceID,
+                                    unavailableAnnounced: unavailableAnnounced)
+    }
+
+    func attach(_ capture: CaptureSource) {
+        self.capture = capture
+    }
+
+    func recordingStarted(recentDeviceChange: Bool) {
+        guard !stopped else { return }
+        needsPostStartRecheck = recentDeviceChange
+        state.resetRetries()
         schedule(after: 0, announce: true)
     }
 
-    private static func schedule(after delay: Double, announce: Bool) {
-        pending?.cancel()
-        let work = DispatchWorkItem {
-            // Runs only while it is the one waiting: a later one cancels it
-            pending = nil
-            followDevices(announce: announce)
+    func devicesChanged() {
+        guard !stopped else { return }
+        // A device change comes as a burst of notifications, and the device list lags a little behind them
+        state.resetRetries()
+        schedule(after: 0.7, announce: true)
+    }
+
+    func stop() {
+        stopped = true
+        pendingWork?.cancel()
+        pendingWork = nil
+        pendingRawMic = nil
+        needsPostStartRecheck = false
+        stopWatchdog()
+    }
+
+    private func schedule(after delay: Double, announce: Bool) {
+        guard !stopped else { return }
+        pendingWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.pendingWork = nil
+            self.followDevices(announce: announce)
         }
-        pending = work
+        pendingWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private static func finishInFlight(fallbackDelay: Double? = nil) {
-        inFlight = false
-        if needsFollowUp {
-            let announce = followUpAnnounce
-            needsFollowUp = false
-            followUpAnnounce = false
-            schedule(after: 0.2, announce: announce)
-        } else if let delay = fallbackDelay, retriesLeft > 0 {
-            retriesLeft -= 1
-            schedule(after: delay, announce: false)
-        }
+    private func discardPendingRaw(matchingUID uid: String, on capture: CaptureSource) {
+        guard let pending = pendingRawMic, pending.uid == uid else { return }
+        pendingRawMic = nil
+        capture.removeRawMic(pending)
     }
 
-    private static func followDevices(announce: Bool) {
-        if inFlight {
-            needsFollowUp = true
-            followUpAnnounce = followUpAnnounce || announce
-            return
+    private func followDevices(announce: Bool) {
+        guard !stopped, let capture, MicDevices.currentCapture() === capture, capture.recordsMic else { return }
+
+        if !state.failedRawUIDs.isEmpty || state.pendingRaw != nil {
+            var connected = Set<String>()
+            for uid in state.failedRawUIDs where RawMic.device(uid: uid) != nil { connected.insert(uid) }
+            if let sourceID = state.pendingRaw?.sourceID, RawMic.device(uid: sourceID) != nil { connected.insert(sourceID) }
+            if let discardedUID = state.pruneDisconnected(connectedUIDs: connected) {
+                discardPendingRaw(matchingUID: discardedUID, on: capture)
+            }
         }
-        guard let capture = currentCapture(), capture.recordsMic else { return }
-        // Clear any previously failed or retried device that has physically disconnected so reconnecting tries raw capture again
-        if !capture.rawMicFailedUIDs.isEmpty {
-            capture.rawMicFailedUIDs = capture.rawMicFailedUIDs.filter { RawMic.device(uid: $0) != nil }
-        }
-        if !capture.rawMicRetriedUIDs.isEmpty {
-            capture.rawMicRetriedUIDs = capture.rawMicRetriedUIDs.filter { RawMic.device(uid: $0) != nil }
-        }
-        let conf = capture.configuration
+
         let devices = MicSelection.getMicrophone()
         let selection = capture.micSelection
         let selectedIsPresent = selection != "default" && devices.contains(where: { $0.uniqueID == selection })
-        if selectedIsPresent { capture.unavailableAnnounced = false }
-        guard let wantedID = selectedIsPresent ? selection : defaultInputUID() else { return }
-        let avDevice = devices.first(where: { $0.uniqueID == wantedID })
+        let wantedID = selectedIsPresent ? selection : MicDevices.defaultInputUID()
+        var suppression: CFDictionary?
+        let snapshot: MicSwitchState.DeviceSnapshot? = wantedID.map { id in
+            let avDevice = devices.first(where: { $0.uniqueID == id })
+            // Fall back to Core Audio's human-readable device name when AVCaptureDevice hasn't enumerated a new device yet
+            let resolvedName = avDevice?.localizedName ?? RawMic.name(ofDeviceUID: id) ?? id
+            // Without macOS's noise suppression wherever it can be left out: an Apple/Beats Bluetooth microphone is
+            // captured through a raw microphone, unless it has failed for that device in this recording
+            if !state.failedRawUIDs.contains(id) {
+                suppression = RawMic.suppression(ofDeviceUID: id)
+            }
+            return MicSwitchState.DeviceSnapshot(id: id, name: resolvedName, inAVCapture: avDevice != nil, hasSuppression: suppression != nil)
+        }
+
+        let evaluation = state.evaluate(selectedIsPresent: selectedIsPresent, wanted: snapshot, announce: announce)
+        if let discardedUID = evaluation.discardPendingRawUID {
+            discardPendingRaw(matchingUID: discardedUID, on: capture)
+        }
+
+        switch evaluation.action {
+        case .none:
+            if needsPostStartRecheck {
+                needsPostStartRecheck = false
+                schedule(after: 0.7, announce: true)
+            }
+        case .retryLater(let delay):
+            schedule(after: delay, announce: false)
+        case .apply(let plan):
+            needsPostStartRecheck = false
+            execute(plan: plan, suppression: suppression, announce: announce, on: capture)
+        }
+    }
+
+    private func execute(plan: MicSwitchState.ApplyPlan, suppression: CFDictionary?, announce: Bool, on capture: CaptureSource) {
+        let wanted = MicDevice(id: plan.wantedID, name: plan.wantedName)
+        var raw: RawMic?
+        if plan.useRawMic {
+            if let reuseUID = plan.reuseRawUID, let existing = pendingRawMic, existing.uid == reuseUID, RawMic.device(uid: existing.uid) != nil {
+                raw = existing
+            } else {
+                if let stale = pendingRawMic {
+                    pendingRawMic = nil
+                    capture.removeRawMic(stale)
+                }
+                guard let suppression else {
+                    state.rawMicCreationFailed(for: plan.wantedID)
+                    followDevices(announce: announce)
+                    return
+                }
+                do {
+                    let created = try RawMic.create(for: wanted, leavingOut: suppression)
+                    capture.trackRawMic(created)
+                    raw = created
+                } catch {
+                    RecLog.write("Microphone: \"\(plan.wantedName)\" is recorded with macOS's noise suppression: \(error.localizedDescription)")
+                    state.rawMicCreationFailed(for: plan.wantedID)
+                    followDevices(announce: announce)
+                    return
+                }
+            }
+        }
+
         let previous = capture.micActiveDevice
         let previousRaw = capture.rawMic
-        // Without macOS's noise suppression wherever it can be left out: an Apple/Beats Bluetooth microphone is
-        // captured through a raw microphone, unless it has failed for that device in this recording
-        let suppression = capture.rawMicFailedUIDs.contains(wantedID) ? nil : RawMic.suppression(ofDeviceUID: wantedID)
-        let targetCaptureNeedsBinding = suppression == nil && avDevice != nil && conf.microphoneCaptureDeviceID != wantedID
-        guard wantedID != previous?.id || (suppression != nil) != (previousRaw != nil) || targetCaptureNeedsBinding else {
-            // If AVCaptureDevice hasn't enumerated this newly-connected device yet, check again shortly
-            if avDevice == nil && previousRaw == nil && retriesLeft > 0 {
-                retriesLeft -= 1
-                schedule(after: 1.0, announce: false)
-            }
-            return
+        let previousCaptureID = capture.configuration.microphoneCaptureDeviceID
+
+        if plan.isDeviceChange {
+            RecLog.write("Microphone switch: from \"\(previous?.name ?? "none")\" to \"\(plan.wantedName)\" (\(plan.changeReason))")
         }
-        // Fall back to Core Audio's human-readable device name when AVCaptureDevice hasn't enumerated a new device yet
-        let resolvedName = avDevice?.localizedName ?? RawMic.name(ofDeviceUID: wantedID) ?? wantedID
-        let wanted = MicDevice(id: wantedID, name: resolvedName)
-        let wantedName = wanted.name
-        var raw: RawMic?
-        if let suppression {
-            do {
-                let created = try RawMic.create(for: wanted, leavingOut: suppression)
-                capture.trackRawMic(created)
-                raw = created
-            } catch {
-                RecLog.write("Microphone: \"\(wantedName)\" is recorded with macOS's noise suppression: \(error.localizedDescription)")
-                capture.rawMicFailedUIDs.insert(wantedID)
-                return followDevices(announce: announce)
-            }
-        }
-        if wantedID != previous?.id {
-            RecLog.write("Microphone switch: from \"\(previous?.name ?? "none")\" to \"\(wantedName)\" (\(selection == "default" ? "the default input changed" : (selectedIsPresent ? "the chosen microphone is back" : "the chosen microphone is gone")))")
-        }
-        // A default input that is not among the capture devices yet is left to the system to pick
-        let previousCaptureID = conf.microphoneCaptureDeviceID
-        conf.microphoneCaptureDeviceID = raw?.uid ?? (avDevice != nil ? wantedID : nil)
-        capture.micActiveDevice = wanted
-        capture.rawMic = raw
-        if announce && selection != "default" && !selectedIsPresent && !capture.unavailableAnnounced {
-            capture.unavailableAnnounced = true
+        // A default input that is not among the capture devices yet is left to the system to pick.
+        // Keep `capture.micActiveDevice` and `capture.rawMic` unchanged until `applyConfiguration` succeeds so a
+        // failed switch rollback never kills an already-running `RawMicCheck` watchdog.
+        capture.configuration.microphoneCaptureDeviceID = raw?.uid ?? plan.directCaptureDeviceID
+
+        if plan.notifyUnavailable {
             // The microphone this recording was started with, whatever the setting says now
-            let body = String(format: "\"%@\" is not connected any more. Recording continues with the default microphone \"%@\".", capture.micSelectionName, wantedName)
+            let body = String(format: "\"%@\" is not connected any more. Recording continues with the default microphone \"%@\".", capture.micSelectionName, plan.wantedName)
             UserNotice.showNotification(.problem, title: "Microphone Unavailable", body: body, id: "holdfast.microphone.\(UUID().uuidString)")
         }
+
+        state.beginApply(plan: plan, rawUID: raw?.uid)
         let how = raw == nil ? "" : " without macOS's noise suppression"
-        inFlight = true
-        capture.applyConfiguration { error in
+
+        capture.applyConfiguration { [weak self] error in
             DispatchQueue.main.async {
-                guard let error = error else {
-                    RecLog.write("Microphone switch: now capturing \"\(wantedName)\"\(how)")
-                    // Only remove the old raw microphone if this recording is still active; if it stopped while
-                    // switching, `CaptureSource.stop` owns tearing down every tracked raw microphone after stopCapture.
-                    if currentCapture() === capture {
-                        if let previousRaw, capture.rawMic !== previousRaw { capture.removeRawMic(previousRaw) }
-                        if let raw, capture.rawMic === raw {
-                            capture.rawMicRetriedUIDs.remove(wantedID)
-                            watch(raw, of: capture)
-                        }
-                        let needsEnumFollowUp = (avDevice == nil && raw == nil) ? 1.0 : nil
-                        finishInFlight(fallbackDelay: needsEnumFollowUp)
-                    } else {
-                        finishInFlight()
-                    }
+                guard let self else { return }
+                let succeeded = (error == nil)
+                if succeeded {
+                    RecLog.write("Microphone switch: now capturing \"\(plan.wantedName)\"\(how)")
+                } else if let error {
+                    RecLog.write("Microphone switch to \"\(plan.wantedName)\"\(how) failed: \(error.localizedDescription)")
+                }
+
+                guard !self.stopped, let activeCapture = self.capture, activeCapture === capture,
+                      MicDevices.currentCapture() === activeCapture else {
+                    _ = self.state.completeApply(succeeded: succeeded)
                     return
                 }
-                RecLog.write("Microphone switch to \"\(wantedName)\"\(how) failed: \(error.localizedDescription)")
-                guard currentCapture() === capture, capture.micActiveDevice == wanted, capture.rawMic === raw else {
-                    finishInFlight()
-                    return
-                }
-                capture.micActiveDevice = previous
-                capture.rawMic = previousRaw
-                conf.microphoneCaptureDeviceID = previousCaptureID
-                var retryDelay: Double = 2.0
-                if let raw {
-                    capture.removeRawMic(raw)
-                    if !capture.rawMicRetriedUIDs.contains(wantedID) {
-                        // replayd discovers new public Core Audio devices asynchronously: retry once after a short settle.
-                        // Tracked per device on `capture` (never reset by Core Audio notifications from our own aggregate).
-                        capture.rawMicRetriedUIDs.insert(wantedID)
-                        retryDelay = 1.0
-                        RecLog.write("Microphone: retrying raw microphone for \"\(wantedName)\" after Core Audio settles")
-                    } else {
-                        capture.rawMicFailedUIDs.insert(wantedID)
-                        retryDelay = 0.5
+
+                let effect = self.state.completeApply(succeeded: succeeded)
+                switch effect {
+                case .succeeded(let removePreviousRaw, let startWatchdog, let stopWatchdog, let followUpDelay, let followUpAnnounce):
+                    activeCapture.micActiveDevice = wanted
+                    activeCapture.rawMic = raw
+                    if let raw, self.pendingRawMic === raw { self.pendingRawMic = nil }
+                    if removePreviousRaw, let previousRaw, previousRaw !== raw {
+                        activeCapture.removeRawMic(previousRaw)
+                    }
+                    if startWatchdog, let raw {
+                        self.startWatchdog(for: raw, on: activeCapture)
+                    } else if stopWatchdog {
+                        self.stopWatchdog()
+                    }
+                    if let delay = followUpDelay {
+                        self.schedule(after: delay, announce: followUpAnnounce)
+                    }
+
+                case .failed(let destroyRawUID, let logSettleRetry, let followUpDelay, let followUpAnnounce):
+                    activeCapture.configuration.microphoneCaptureDeviceID = previousCaptureID
+                    if let destroyRawUID {
+                        if let raw, raw.uid == destroyRawUID { activeCapture.removeRawMic(raw) }
+                        self.discardPendingRaw(matchingUID: destroyRawUID, on: activeCapture)
+                    } else if logSettleRetry, let raw {
+                        // Keep the same RawMic aggregate alive so replayd can discover its UID during settle
+                        self.pendingRawMic = raw
+                        RecLog.write("Microphone: retrying raw microphone for \"\(plan.wantedName)\" after Core Audio settles")
+                    }
+                    if let delay = followUpDelay {
+                        self.schedule(after: delay, announce: followUpAnnounce)
                     }
                 }
-                finishInFlight(fallbackDelay: retryDelay)
             }
         }
     }
 
-    /// The check of the raw microphone the current recording captures through, every 0.5 s
-    private static var rawMicCheck: DispatchSourceTimer?
-    private static weak var watchedCapture: CaptureSource?
-
-    /// Stops the raw-microphone watchdog timer when a recording stops or its stream is released
-    static func stopWatching(for capture: CaptureSource? = nil) {
-        if let capture, watchedCapture !== capture { return }
-        rawMicCheck?.cancel()
-        rawMicCheck = nil
-        watchedCapture = nil
+    private func stopWatchdog(ifToken token: UInt64? = nil) {
+        if let token, watchdogToken != token { return }
+        watchdogToken &+= 1
+        watchdog?.cancel()
+        watchdog = nil
     }
 
     /// Gives `raw` up for the microphone itself once it stops delivering (`RawMicCheck`). Called when the stream has
-    /// begun capturing it; ends by itself when the recording or its raw microphone changes.
-    private static func watch(_ raw: RawMic, of capture: CaptureSource) {
-        rawMicCheck?.cancel()
+    /// begun capturing it; Core Audio mute polling runs on `MicDevices.muteCheckQueue` so a `coreaudiod` stall never
+    /// freezes the main thread.
+    private func startWatchdog(for raw: RawMic, on capture: CaptureSource) {
+        stopWatchdog()
+        let token = watchdogToken
         var switched = DispatchTime.now().uptimeNanoseconds
-        let check = DispatchSource.makeTimerSource(queue: .main)
-        rawMicCheck = check
-        watchedCapture = capture
-        check.schedule(deadline: .now() + 0.5, repeating: 0.5)
-        check.setEventHandler {
-            func end() {
-                if rawMicCheck === check {
-                    rawMicCheck = nil
-                    watchedCapture = nil
+        let timer = DispatchSource.makeTimerSource(queue: MicDevices.muteCheckQueue)
+        watchdog = timer
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            let muted = RawMic.isInputMuted(deviceUID: raw.source.id) || RawMic.isInputMuted(deviceUID: raw.uid)
+            DispatchQueue.main.async {
+                guard let self, !self.stopped, self.watchdogToken == token,
+                      let activeCapture = self.capture, activeCapture === capture,
+                      MicDevices.currentCapture() === activeCapture, activeCapture.rawMic === raw else {
+                    self?.stopWatchdog(ifToken: token)
+                    return
                 }
-                check.cancel()
+                let now = DispatchTime.now().uptimeNanoseconds
+                // Do not mistake recording pause or hardware/system mute (AirPods stem pinch, Control Center, headset mute)
+                // for a broken RawMic: reset the check baseline while paused or muted.
+                if MicDevices.isRecordingPaused() || muted {
+                    switched = now
+                    return
+                }
+                let heard = activeCapture.microphoneHeard.latest
+                guard let failure = RawMicCheck.failure(switched: switched, lastBuffer: heard.buffer, lastSound: heard.sound,
+                                                        now: now) else { return }
+                self.stopWatchdog(ifToken: token)
+                RecLog.write(RawMicCheck.givenUpLine(failure, microphone: raw.source.name))
+                self.state.watchdogGaveUp(for: raw.source.id)
+                self.schedule(after: 0, announce: false)
             }
-            guard currentCapture() === capture, capture.rawMic === raw else { return end() }
-            let now = DispatchTime.now().uptimeNanoseconds
-            // Do not mistake recording pause or hardware/system mute (AirPods stem pinch, Control Center, headset mute)
-            // for a broken RawMic: reset the check baseline while paused or muted.
-            if isRecordingPaused() || RawMic.isInputMuted(deviceUID: raw.source.id) || RawMic.isInputMuted(deviceUID: raw.uid) {
-                switched = now
-                return
-            }
-            let heard = capture.microphoneHeard.latest
-            guard let failure = RawMicCheck.failure(switched: switched, lastBuffer: heard.buffer, lastSound: heard.sound,
-                                                    now: now) else { return }
-            end()
-            RecLog.write(RawMicCheck.givenUpLine(failure, microphone: raw.source.name))
-            capture.rawMicFailedUIDs.insert(raw.source.id)
-            retriesLeft = 3
-            schedule(after: 0, announce: false)
         }
-        check.resume()
+        timer.resume()
     }
 }
 
@@ -371,13 +443,11 @@ final class RawMic: Sendable {
     let source: MicDevice
     /// Its own UID: what the stream is given as `microphoneCaptureDeviceID`
     let uid: String
-    private let device: AudioObjectID
     private let removed = Atomic<Bool>(false)
 
-    private init(source: MicDevice, uid: String, device: AudioObjectID) {
+    private init(source: MicDevice, uid: String) {
         self.source = source
         self.uid = uid
-        self.device = device
     }
 
     /// Where the UID of every raw microphone of Holdfast begins; nil without a bundle identifier
@@ -461,12 +531,14 @@ final class RawMic: Sendable {
         guard status == noErr, device != AudioObjectID(kAudioObjectUnknown) else {
             throw RecordingError("its raw microphone could not be created (Core Audio error \(status)).")
         }
-        return RawMic(source: source, uid: uid, device: device)
+        return RawMic(source: source, uid: uid)
     }
 
-    /// Removes the device, once; a failure is logged, and `removeLeftovers` takes it at the next launch
+    /// Removes the device, once; resolves by UID so a reused `AudioObjectID` after `coreaudiod` restart or
+    /// `removeOwn()` is never destroyed by mistake. A failure is logged, and `removeLeftovers` takes it at the next launch.
     func remove() {
         guard !removed.exchange(true, ordering: .relaxed) else { return }
+        guard let device = RawMic.device(uid: uid) else { return }
         let status = AudioHardwareDestroyAggregateDevice(device)
         if status != noErr { RecLog.write("Microphone: the raw microphone of \"\(source.name)\" could not be removed (Core Audio error \(status)); it is removed when Holdfast starts next") }
     }

@@ -6,10 +6,9 @@
 import AVFoundation
 import Foundation
 
-/// Where one recording is written and the settings its stop and what follows it (audio mix, preview,
-/// notifications) work from, so changing a setting in the meantime cannot redirect them to another file. Built
-/// once in `RecorderController.startPrepared`. The settings of the stream and the encoder are not here: `CaptureSource`
-/// and `MovieWriter.prepareVideo` read them from `AppSettings` once, while the recording starts.
+/// Where one recording is written and the settings its start, stop and what follows it (video codec/HDR/alpha,
+/// audio mix, preview, notifications) work from, so changing a setting in the meantime cannot mismatch capture
+/// against the writer or redirect post-processing to another file. Built once in `RecorderController.startPrepared`.
 ///
 /// The URLs of its files are those of `files` and read as its own: `recording.rawURL` is `recording.files.rawURL`.
 @dynamicMemberLookup
@@ -39,6 +38,10 @@ struct RecordingContext {
     let levelVoices: Bool
     /// Whether this recording captures HDR video (also used by Save Frame so changing the setting mid-recording does not mismatch)
     let recordHDR: Bool
+    /// Whether this recording captures transparent video (MOV + HEVC with alpha when not HDR)
+    let withAlpha: Bool
+    /// Whether this recording uses HEVC (true for HDR, alpha, or H.265 encoder selection)
+    let usesHEVC: Bool
     let files: RecordingFiles
 
     subscript<T>(dynamicMember file: KeyPath<RecordingFiles, T>) -> T { files[keyPath: file] }
@@ -62,7 +65,7 @@ struct RecordingContext {
     /// was started is handed in: `recordMic` is whether it got a microphone, `saveDirectory` the folder
     /// `RecorderController.start` has checked, `tap` whether its system audio is to come from the process tap,
     /// `reserved` the names of the recordings that are not final yet (`RecordingFileStore.newBase`).
-    init(audioOnly: Bool, recordMic: Bool, fastStart: Bool, saveDirectory: String, tap: Bool = false, reserved: Set<String> = [], recordHDR: Bool = AppSettings.recordHDR) {
+    init(audioOnly: Bool, recordMic: Bool, fastStart: Bool, saveDirectory: String, tap: Bool = false, reserved: Set<String> = []) {
         let systemAudio = RecordingContext.wantsSystemAudio(audioOnly: audioOnly, fastStart: fastStart)
         let systemAudioBackup = systemAudio && tap
         let remuxAudio = AppSettings.remuxAudio
@@ -82,7 +85,9 @@ struct RecordingContext {
         self.audioQuality = AppSettings.audioQuality.rawValue
         self.keepUnmixed = AppSettings.keepUnmixed
         self.levelVoices = AppSettings.levelVoices
-        self.recordHDR = recordHDR
+        self.recordHDR = AppSettings.recordHDR
+        self.withAlpha = AppSettings.withAlpha
+        self.usesHEVC = AppSettings.usesHEVC
 
         files = RecordingFiles(base: RecordingFileStore(directory: saveDirectory).newBase(reserved: reserved), audioOnly: audioOnly,
                                recordMic: recordMic, systemAudio: systemAudio, remuxAudio: remuxAudio,

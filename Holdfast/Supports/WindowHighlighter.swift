@@ -123,6 +123,7 @@ class WindowHighlighter {
     }
 
     private func beginHighlighting() {
+        cancel()
         for screen in NSScreen.screens {
             let cover = EscPanel(contentRect: screen.frame, styleMask: [.nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: false)
             cover.contentView = NSHostingView(rootView: CoverView())
@@ -301,7 +302,7 @@ class EscPanel: NSPanel {
     }
     override func close() {
         super.close()
-        contentView = nil
+        clearContentAsync()
     }
 }
 

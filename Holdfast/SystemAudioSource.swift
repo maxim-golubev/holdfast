@@ -343,6 +343,9 @@ final class SystemAudioSource {
         control.sync { tearDown() }
     }
 
+    /// The generation of the tap currently delivering buffers, or 0 when none is. Any thread.
+    var currentGeneration: Int { delivering.load(ordering: .acquiring) }
+
     /// The tap runs and delivers only zeros while the Mac plays sound (`SilentTap`, decided by the writer from what
     /// the tracks hold): it is torn down and built again like one that stopped delivering, the next construction
     /// after the same one failed twice. `generation` defaults to the active generation when called, so a queued
@@ -362,10 +365,17 @@ final class SystemAudioSource {
         control.async { [self] in deaf = false }
     }
 
-    /// For quitting: tears down every tap that is still running
-    static func stopAll() {
+    /// For quitting: tears down every tap that is still running, bounded by `timeout` so a hung Core Audio tap
+    /// cannot stall `applicationWillTerminate` before `RawMic.removeOwn()` and `RecLog.flush()`.
+    static func stopAll(timeout: TimeInterval = 0.5) {
         let sources = live.withLock { $0.values.compactMap { $0.source } }
-        sources.forEach { $0.stopNow() }
+        guard !sources.isEmpty else { return }
+        let group = DispatchGroup()
+        for source in sources {
+            group.enter()
+            source.stop { group.leave() }
+        }
+        _ = group.wait(timeout: .now() + timeout)
     }
 
     // MARK: - Control queue
@@ -733,7 +743,7 @@ final class CallAudioSource {
 enum SystemAudioPermission {
     private static let service = "kTCCServiceAudioCapture" as CFString
     private typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
-    private typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> DarwinBoolean
+    private typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (DarwinBoolean) -> Void) -> DarwinBoolean
 
     private static let framework: UnsafeMutableRawPointer? = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
 
@@ -766,7 +776,7 @@ enum SystemAudioPermission {
             lock.unlock()
             if first { done(granted) }
         }
-        if !request(service, nil, { granted in finish(granted) }).boolValue {
+        if !request(service, nil, { granted in finish(granted.boolValue) }).boolValue {
             finish(nil)
         }
     }

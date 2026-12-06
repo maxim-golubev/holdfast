@@ -28,6 +28,8 @@ final class FakeCapture: RecordingCapture {
     private let journal: Journal
     /// While set, `stop` does not answer until `answer()`
     var holdsStop = false
+    var tapGeneration: Int?
+    private(set) var rebuildGenerations = [Int?]()
     private var waiting: ((Error?) -> Void)?
     init(_ journal: Journal) { self.journal = journal }
 
@@ -41,6 +43,11 @@ final class FakeCapture: RecordingCapture {
     }
     func releaseStream() { journal.note("capture.release") }
     func rebuildDeafTap() { journal.note("capture.rebuild") }
+    var currentTapGeneration: Int? { tapGeneration }
+    func rebuildDeafTap(generation: Int?) {
+        rebuildGenerations.append(generation)
+        rebuildDeafTap()
+    }
     func tapHeardAgain() { journal.note("capture.heard") }
 }
 
@@ -598,7 +605,7 @@ func sessionTests() async {
     await test("session: the monitor stops with the capture, not when the main thread gets round to taking the writer") {
         let rig = try Rig("session-monitor-stop")
         let run = try rig.start()
-        let queue = rig.controller.queue
+        let queue = rig.queue
         queue.sync {
             run.writer.sessionStart = time(0)
             run.writer.clockAnchor = (time(0), DispatchTime.now().uptimeNanoseconds)
@@ -751,5 +758,80 @@ func sessionTests() async {
         let second = try require(multi.begin(.screen), "second")
         expect(first.queue !== second.queue, "each session gets its own serial sample queue")
         second.abandonStart()
+    }
+
+    await test("session: overlapping starts during requestingPermissions and quitRequested refusal clean up properly") {
+        let rig = try Rig("session-permissions-quit")
+        expect(rig.controller.beginPermissionRequest(), "first permission request accepted")
+        expect(rig.controller.requestingPermissions, "requestingPermissions is set")
+        // Overlapping permission and non-permission starts must be refused without abandoning the first start's overlay
+        expect(!rig.controller.beginPermissionRequest(), "overlapping permission request refused")
+        expect(rig.controller.begin(.screen) == nil, "non-permission begin refused while requestingPermissions")
+        expect(rig.controller.requestingPermissions, "requestingPermissions stays set")
+        expectEqual(rig.journal.count("abandoned"), 0, "overlapping start does not abandon the active permission request's overlay")
+        expectEqual(rig.journal.count("refused: quitting"), 0, "no quitting refusal while requesting permissions")
+        rig.controller.endPermissionRequest()
+        expect(!rig.controller.requestingPermissions, "requestingPermissions cleared")
+
+        // While a recording is running, beginPermissionRequest refuses without abandoning the running recording's overlay
+        try rig.start()
+        expect(!rig.controller.beginPermissionRequest(), "permission request refused while recording")
+        expectEqual(rig.journal.count("abandoned"), 0, "running recording's overlay is untouched")
+        rig.controller.stop()
+        expect(await rig.idle(), "idle")
+
+        // While quitting, both beginPermissionRequest and begin refuse with .quitting AND call startAbandoned
+        rig.controller.exportStarted()
+        var replied = 0
+        expect(!rig.controller.canQuit { replied += 1 }, "waiting for export")
+        expect(rig.controller.quitRequested, "quitRequested is set")
+        expect(!rig.controller.beginPermissionRequest(), "permission request refused while quitting")
+        expect(!rig.controller.requestingPermissions, "requestingPermissions not set on refusal")
+        expectEqual(rig.journal.count("refused: quitting"), 1, "quitting refusal reported for permission start")
+        expectEqual(rig.journal.count("abandoned"), 1, "startAbandoned cleans up overlay on permission refusal while quitting")
+        expect(rig.controller.begin(.screen) == nil, "non-permission begin refused while quitting")
+        expectEqual(rig.journal.count("refused: quitting"), 2, "quitting refusal reported for non-permission start")
+        expectEqual(rig.journal.count("abandoned"), 2, "startAbandoned cleans up overlay on begin refusal while quitting")
+        rig.controller.exportEnded()
+        expectEqual(replied, 1, "quit replies once export finishes")
+    }
+
+    await test("session: tapSilent captures currentTapGeneration on the sample queue before main-thread dispatch") {
+        let rig = try Rig("session-tap-generation")
+        let (_, capture, writer) = try rig.start()
+        capture.tapGeneration = 7
+        rig.queue.sync {
+            writer.events.tapSilent(.rebuild(attempt: 1))
+            // Advance generation immediately on the sample queue before the main thread runs
+            capture.tapGeneration = 8
+        }
+        expect(await rig.wait { capture.rebuildGenerations.count == 1 }, "rebuildDeafTap(generation:) ran on main thread")
+        expectEqual(capture.rebuildGenerations, [7], "captured generation 7 synchronously on sample queue, not later generation 8")
+        rig.controller.stop()
+        expect(await rig.idle(), "idle")
+    }
+
+    await test("session: stopCapture timeout finishes cleanly and ignores late capture.stop completion") {
+        RecLog.lines = []
+        let rig = try Rig("session-stop-timeout")
+        let (session, capture, _) = try rig.start()
+        session.stopCaptureTimeout = 0.08
+        capture.holdsStop = true
+        rig.controller.stop()
+        expect(await rig.idle(), "stop completes after stopCaptureTimeout even when capture.stop hangs")
+        expect(RecLog.lines.contains { $0.contains("Stopping the capture timed out") }, "timeout logged: \(RecLog.lines)")
+        expectEqual(rig.journal.count("writer.finish"), 1, "writer finished once")
+        expectEqual(rig.journal.count("save"), 1, "saved once")
+        // Late completion after timeout must be completely idempotent
+        capture.answer()
+        await rig.settle()
+        expectEqual(rig.journal.count("writer.finish"), 1, "late capture.stop does not finish writer again")
+        expectEqual(rig.journal.count("save"), 1, "late capture.stop does not save again")
+        expectEqual(rig.controller.state, .idle, "stays idle")
+
+        // withTimeout normal completion cancels timer and returns cleanly
+        try await withTimeout(seconds: 5, message: "should not time out") {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
     }
 }

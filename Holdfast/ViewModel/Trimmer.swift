@@ -7,19 +7,20 @@ import SwiftUI
 import AVKit
 
 /// The trimmer of one video: the player, its trimming controls, and the export of the clip
-class TrimmerModel: NSObject, ObservableObject {
+class TrimmerModel: ObservableObject {
     @Published var playerView: AVPlayerView
     var asset: AVAsset?
     var fileUrl: URL?
     var playerItem: AVPlayerItem?
     weak var nsWindow: NSWindow?
-    private var observesStatus = false
+    private var statusObservation: NSKeyValueObservation?
+    private var canTrimObservation: NSKeyValueObservation?
+    private var trimmingStarted = false
     /// Set if the item fails to load before `WindowAccessor` attaches the window
     private var closeWhenOpened = false
     
-    override init() {
+    init() {
         self.playerView = AVPlayerView()
-        super.init()
         self.playerView.player = AVPlayer()
     }
 
@@ -34,6 +35,7 @@ class TrimmerModel: NSObject, ObservableObject {
     func loadVideo(fromUrl: URL) {
         fileUrl = fromUrl
         closeWhenOpened = false
+        trimmingStarted = false
         asset = AVURLAsset(url: fromUrl)
         guard let asset = asset else { return }
         // Loading again must not leave the observers of the item before
@@ -43,32 +45,29 @@ class TrimmerModel: NSObject, ObservableObject {
         playerView.player?.replaceCurrentItem(with: playerItem)
         playerView.controlsStyle = .inline
         
-        playerItem.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), options: [.new], context: nil)
-        observesStatus = true
+        statusObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            DispatchQueue.main.async { self?.updateTrimmingState(for: item) }
+        }
+        canTrimObservation = playerView.observe(\.canBeginTrimming, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, let item = self.playerItem else { return }
+                self.updateTrimmingState(for: item)
+            }
+        }
     }
     
-    /// Takes the status observer off the current item. Safe to call more than once.
+    /// Takes the KVO observations off the current item and player view. Safe to call more than once.
     private func removeObservers() {
-        if observesStatus, let playerItem = playerItem {
-            playerItem.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status))
-        }
-        observesStatus = false
+        statusObservation?.invalidate()
+        statusObservation = nil
+        canTrimObservation?.invalidate()
+        canTrimObservation = nil
     }
     
     deinit { removeObservers() }
-    
-    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
-        guard let playerItem = object as? AVPlayerItem, keyPath == #keyPath(AVPlayerItem.status) else {
-            super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.playerStatusChanged(for: playerItem)
-        }
-    }
 
-    private func playerStatusChanged(for playerItem: AVPlayerItem) {
-        guard playerItem === self.playerItem else { return }
+    private func updateTrimmingState(for playerItem: AVPlayerItem) {
+        guard playerItem === self.playerItem, !trimmingStarted else { return }
         if playerItem.status == .failed {
             // Nothing to trim: the window would stay black without a word
             removeObservers()
@@ -81,24 +80,23 @@ class TrimmerModel: NSObject, ObservableObject {
             }
             return
         }
-        if playerItem.status == .readyToPlay {
+        if playerItem.status == .readyToPlay && playerView.canBeginTrimming {
+            trimmingStarted = true
             removeObservers()
-            if playerView.canBeginTrimming {
-                playerView.beginTrimming { [weak self] result in
-                    guard let self else { return }
-                    // Read before the window goes, which takes the player down; the clip is exported after it
-                    // and reported either way
-                    let duration = playerItem.duration
-                    let start = playerItem.reversePlaybackEndTime.isNumeric ? playerItem.reversePlaybackEndTime : .zero
-                    let end = playerItem.forwardPlaybackEndTime.isNumeric ? playerItem.forwardPlaybackEndTime : (duration.isNumeric ? duration : start)
-                    let clampedStart = start < .zero ? .zero : start
-                    let clampedEnd = end < clampedStart ? clampedStart : end
-                    let timeRange = CMTimeRangeFromTimeToTime(start: clampedStart, end: clampedEnd)
-                    let fileUrl = self.fileUrl, asset = self.asset
-                    self.nsWindow?.close()
-                    guard result == .okButton, let fileUrl, let asset else { return }
-                    TrimmerModel.exportClip(of: asset, from: fileUrl, timeRange: timeRange)
-                }
+            playerView.beginTrimming { [weak self] result in
+                guard let self else { return }
+                // Read before the window goes, which takes the player down; the clip is exported after it
+                // and reported either way
+                let duration = playerItem.duration
+                let start = playerItem.reversePlaybackEndTime.isNumeric ? playerItem.reversePlaybackEndTime : .zero
+                let end = playerItem.forwardPlaybackEndTime.isNumeric ? playerItem.forwardPlaybackEndTime : (duration.isNumeric ? duration : start)
+                let clampedStart = start < .zero ? .zero : start
+                let clampedEnd = end < clampedStart ? clampedStart : end
+                let timeRange = CMTimeRangeFromTimeToTime(start: clampedStart, end: clampedEnd)
+                let fileUrl = self.fileUrl, asset = self.asset
+                self.nsWindow?.close()
+                guard result == .okButton, let fileUrl, let asset else { return }
+                TrimmerModel.exportClip(of: asset, from: fileUrl, timeRange: timeRange)
             }
         }
     }
@@ -210,11 +208,7 @@ struct VideoTrimmerView: View {
             window?.styleMask.insert(.resizable)
             playerViewModel.attachWindow(window)
         }, onWindowClose: {
-            let window = playerViewModel.nsWindow
             playerViewModel.cleanup()
-            DispatchQueue.main.async { [weak window] in
-                window?.contentView = nil
-            }
         }))
     }
 }

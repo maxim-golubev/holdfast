@@ -443,4 +443,167 @@ func mixerTests() async {
         try await RecordingMixer.mixPackage(system: sys, microphone: mic, volumes: (1, 1), levelVoices: true, to: mixed, settings: TestMovie.aac)
         expect(FileManager.default.fileExists(atPath: mixed.path), "short 2.5 s mix succeeded without false out-of-step rejection")
     }
+
+    await test("AVAudioFile.readFrames: fills short reads, handles EOF across compressed codecs, and never swallows real errors") {
+        // Error classification: ONLY Foundation._GenericObjCError code 0 is EOF
+        expect(AVAudioFile.isEOFError(NSError(domain: "Foundation._GenericObjCError", code: 0)), "GenericObjCError code 0 is EOF")
+        expect(!AVAudioFile.isEOFError(NSError(domain: "Foundation._GenericObjCError", code: 1)), "non-zero code is not EOF")
+        expect(!AVAudioFile.isEOFError(NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))), "POSIX I/O error is not EOF")
+        expect(!AVAudioFile.isEOFError(NSError(domain: NSOSStatusErrorDomain, code: -50)), "OSStatus error is not EOF")
+        expect(!AVAudioFile.isEOFError(RecordingError("disk error")), "RecordingError is not EOF")
+
+        let folder = try Suite.folder("readframes-codecs")
+        // Odd non-4096-multiple frame count (5000 frames ~ 0.104 s) across AAC, ALAC, FLAC, Opus
+        let oddFrames = 5000
+        let samples = (0..<oddFrames).map { Float(0.25 * sin(2 * Double.pi * 440 * Double($0) / 48000)) }
+        for format in [AudioFormat.aac, .alac, .flac, .opus] {
+            let settings = MovieWriter.audioSettings(format: format.rawValue, quality: 128, videoFormat: nil)
+            let url = folder.appendingPathComponent("odd-\(format.rawValue).\(format.packageFileEnding)")
+            try TestPackage.write(samples, to: url, settings: settings)
+            let file = try AVAudioFile(forReading: url)
+            let buffer = try require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 480), "buffer")
+            let scratch = try require(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 480), "scratch")
+            var total = 0
+            while file.framePosition < file.length {
+                let got = Int(try file.readFrames(into: buffer, count: 480, scratch: scratch))
+                if got == 0 { break }
+                total += got
+            }
+            expect(total >= oddFrames - 1024 && total <= Int(file.length) + 1024, "\(format): read \(total) frames cleanly to EOF (file.length=\(file.length))")
+            // Reading past EOF returns 0 cleanly without throwing
+            let afterEOF = try file.readFrames(into: buffer, count: 480, scratch: scratch)
+            expectEqual(afterEOF, 0, "\(format): reading at EOF returns 0")
+        }
+
+        // checkTiming / envelope(of:) on < 30 s Opus .caf and FLAC files of odd non-4096-multiple length (3.17 s)
+        for format in [AudioFormat.opus, .flac] {
+            let settings = MovieWriter.audioSettings(format: format.rawValue, quality: 128, videoFormat: nil)
+            let ext = format.packageFileEnding
+            let sys = try TestMovie.writeAudio(to: folder.appendingPathComponent("timing-sys-\(format.rawValue).\(ext)"), seconds: 3.17, settings: settings) { $0 >= 0.4 && $0 < 1.9 ? 0.25 : 0 }
+            let mic = try TestMovie.writeAudio(to: folder.appendingPathComponent("timing-mic-\(format.rawValue).\(ext)"), seconds: 3.17, settings: settings) { $0 >= 1.5 && $0 < 2.8 ? 0.2 : 0 }
+            let out = folder.appendingPathComponent("timing-mix-\(format.rawValue).\(format.fileEnding)")
+            try await RecordingMixer.mixPackage(system: sys, microphone: mic, volumes: (1, 1), to: out, settings: settings)
+            try RecordingMixer.checkTiming(of: out, sources: [(sys, 1), (mic, 1)])
+            // Shifted mix is still rejected
+            let shifted = try TestMovie.writeAudio(to: folder.appendingPathComponent("timing-bad-\(format.rawValue).\(format.fileEnding)"), seconds: 3.17, settings: settings) { t in
+                let s = t + 0.6
+                return (s >= 0.4 && s < 1.9) || (s >= 1.5 && s < 2.8) ? 0.25 : 0
+            }
+            await expectThrows("\(format): out-of-step short mix rejected") {
+                try RecordingMixer.checkTiming(of: shifted, sources: [(sys, 1), (mic, 1)])
+            }
+        }
+    }
+
+    await test("Watchdog: waits for cancelled worker to unwind before resuming caller, and defers cleanup if worker hangs") {
+        // Case 1: Worker obeys cancelAction and finishes cleanup in 120 ms; caller must not resume until worker exits
+        final class Flag: @unchecked Sendable {
+            let lock = NSLock()
+            var workerExited = false
+            var cancelled = false
+            var abandonedRan = false
+        }
+        let flag1 = Flag()
+        let folder = try Suite.folder("watchdog-drain")
+        let temp1 = folder.appendingPathComponent("staged1.tmp")
+        try Data("active".utf8).write(to: temp1)
+        do {
+            _ = try await RecordingMixer.runWithWatchdog(limit: 0.12, drainTimeout: 2.0, stallMessage: "stalled test 1") { watchdog in
+                let cancelled = DispatchSemaphore(value: 0)
+                watchdog.setCancelAction {
+                    flag1.lock.lock(); flag1.cancelled = true; flag1.lock.unlock()
+                    cancelled.signal()
+                }
+                _ = cancelled.wait(timeout: .now() + 5)
+                // Simulate worker closing files after cancel arrives
+                usleep(120_000)
+                flag1.lock.lock(); flag1.workerExited = true; flag1.lock.unlock()
+                return 0
+            }
+            expect(false, "expected watchdog to throw")
+        } catch let error as RecordingMixer.StallError {
+            let (exitedBeforeCaller, wasCancelled) = flag1.lock.withLock { (flag1.workerExited, flag1.cancelled) }
+            expect(error.drained, "worker drained cleanly before caller resumed")
+            expect(wasCancelled, "cancelAction fired")
+            expect(exitedBeforeCaller, "worker finished unwinding BEFORE caller resumed")
+            try FileManager.default.removeItem(at: temp1)
+        }
+
+        // Case 2: Worker stays stuck past drainTimeout; caller gets drained == false and onAbandonedExit cleans up on late exit
+        let flag2 = Flag()
+        let temp2 = folder.appendingPathComponent("staged2.tmp")
+        try Data("wedged".utf8).write(to: temp2)
+        let releaseWorker = DispatchSemaphore(value: 0)
+        do {
+            _ = try await RecordingMixer.runWithWatchdog(
+                limit: 0.1,
+                drainTimeout: 0.15,
+                stallMessage: "stalled test 2",
+                onAbandonedExit: {
+                    try? FileManager.default.removeItem(at: temp2)
+                    flag2.lock.withLock { flag2.abandonedRan = true }
+                }
+            ) { _ in
+                _ = releaseWorker.wait(timeout: .now() + 5)
+                return 0
+            }
+            expect(false, "expected hung worker to throw StallError")
+        } catch let error as RecordingMixer.StallError {
+            expect(!error.drained, "hung worker reports drained == false so caller does not delete open files")
+            expect(FileManager.default.fileExists(atPath: temp2.path), "staging file untouched while worker still running")
+            releaseWorker.signal()
+            let deadline = Date().addingTimeInterval(2)
+            while !flag2.lock.withLock({ flag2.abandonedRan }) && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            expect(flag2.lock.withLock({ flag2.abandonedRan }), "onAbandonedExit fires when worker eventually unwinds")
+            expect(!FileManager.default.fileExists(atPath: temp2.path), "onAbandonedExit cleaned up staging file once worker closed it")
+        }
+    }
+
+    #if canImport(LAME)
+    await test("MP3 encoding: encodes AAC/ALAC/FLAC/Opus, mono, upsampled rates, odd lengths, and rejects empty/corrupt inputs") {
+        let folder = try Suite.folder("mp3-encoding")
+        // 1. All compressed/lossless input formats at odd non-8192-multiple frame count (2.13 s = 102,240 frames)
+        let oddSamples = (0..<102_240).map { Float(0.25 * sin(2 * Double.pi * 440 * Double($0) / 48000)) }
+        for (format, bitrate) in [(AudioFormat.aac, 128), (.alac, 192), (.flac, 256), (.opus, 320)] {
+            let settings = MovieWriter.audioSettings(format: format.rawValue, quality: bitrate, videoFormat: nil)
+            let src = try TestPackage.write(oddSamples, to: folder.appendingPathComponent("src-\(format.rawValue).\(format.packageFileEnding)"), settings: settings)
+            let dst = folder.appendingPathComponent("out-\(format.rawValue)-\(bitrate).mp3")
+            try RecordingMixer.encodeToMP3(source: src, destination: dst, bitrate: bitrate)
+            try RecordingMixer.verifyConversion(source: src, output: dst)
+            expect(try TestMovie.level(of: dst, from: 0.2, to: 1.8) > 0.1, "\(format) @ \(bitrate) kbps: MP3 contains audio")
+        }
+
+        // 2. Mono + non-48 kHz upsampling (16 kHz, 24 kHz, 44.1 kHz)
+        for (rate, channels) in [(16000.0, 1), (24000.0, 2), (44100.0, 1)] {
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: channels,
+                AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+            ]
+            let src = folder.appendingPathComponent("rate-\(Int(rate))-ch\(channels).caf")
+            let count = Int(rate * 1.5)
+            let samples = (0..<count).map { Float(0.25 * sin(2 * Double.pi * 440 * Double($0) / rate)) }
+            try TestPackage.write(samples, to: src, settings: settings)
+            let dst = folder.appendingPathComponent("rate-\(Int(rate))-ch\(channels).mp3")
+            try RecordingMixer.encodeToMP3(source: src, destination: dst, bitrate: 192)
+            try RecordingMixer.verifyConversion(source: src, output: dst)
+            let outFile = try AVAudioFile(forReading: dst)
+            expectEqual(Int(outFile.fileFormat.sampleRate.rounded()), 48000, "\(Int(rate)) Hz ch\(channels): upsampled to 48 kHz MP3")
+        }
+
+        // 3. 0-length file and corrupt file throw real errors (never silently succeed)
+        let empty = folder.appendingPathComponent("empty.caf")
+        let emptyWriter = try AVAudioFile(forWriting: empty, settings: TestPackage.float, commonFormat: .pcmFormatFloat32, interleaved: false)
+        emptyWriter.close()
+        await expectThrows("0-length source rejected") {
+            try RecordingMixer.encodeToMP3(source: empty, destination: folder.appendingPathComponent("empty.mp3"), bitrate: 192)
+        }
+        let corrupt = folder.appendingPathComponent("corrupt.m4a")
+        try Data(repeating: 0xAA, count: 4096).write(to: corrupt)
+        await expectThrows("corrupt source rejected") {
+            try RecordingMixer.encodeToMP3(source: corrupt, destination: folder.appendingPathComponent("corrupt.mp3"), bitrate: 192)
+        }
+    }
+    #endif
 }

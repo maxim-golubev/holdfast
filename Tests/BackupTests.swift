@@ -23,11 +23,11 @@ func toneBuffer(frequency: Double, at seconds: Double, pts: CMTime, frames: Int 
 }
 
 /// How strong each of `frequencies` is in every 10 ms of an audio track (or of an audio file when `track` is nil)
-func toneStrengths(_ url: URL, track index: Int? = 0, frequencies: [Double]) throws -> [[Float]] {
+func toneStrengths(_ url: URL, track index: Int? = 0, frequencies: [Double]) async throws -> [[Float]] {
     var mono = [Float]()
     if let index {
         let asset = AVURLAsset(url: url)
-        let tracks = try loadAudioTracksSync(asset)
+        let tracks = try await asset.loadTracks(withMediaType: .audio).sorted { $0.trackID < $1.trackID }
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: tracks[index], outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
@@ -197,7 +197,7 @@ func backupTests() async {
             expectClose(track.end, 4, within: name == "call tap" ? 1.05 : 0.25, "the \(name) track is as long as the recording")
         }
         // The call tap's track: its tone where it delivered, silence elsewhere, and its spans say where
-        let callTone = try toneStrengths(run.recording.rawURL, track: 2, frequencies: [2000])[0]
+        let callTone = try await toneStrengths(run.recording.rawURL, track: 2, frequencies: [2000])[0]
         expect(callTone[210..<290].allSatisfy { $0 > 0.05 }, "the call tap's audio is in its track from 2 s to 3 s")
         expect(callTone[20..<190].allSatisfy { $0 < 0.001 }, "and silence before it")
         let callSpans = try require(TapSpans.read(callSpansURL), "the call tap's spans")
@@ -228,7 +228,7 @@ func backupTests() async {
         let plan = try await RecordingMixer.mix(source: raw, output: mixURL, fileType: .mp4, audioSettings: run.recording.audioSettings, tapSpans: spans) { _ in }
         try await RecordingMixer.verify(source: raw, output: mixURL, plan: plan)
         expectEqual(plan.segments.map(\.source), [.tap, .backup, .tap], "the tap, the backup, the tap")
-        let found = runs(sources(try toneStrengths(mixURL, frequencies: [440, 1000])))
+        let found = runs(sources(try await toneStrengths(mixURL, frequencies: [440, 1000])))
         expectEqual(found.map(\.source), ["t", "b", "t"], "the mix holds the tap, then the backup, then the tap again: \(found)")
         if found.count == 3 {
             expectClose(found[1].start, 27, within: 0.02, "the backup from where the tap died")
@@ -245,7 +245,7 @@ func backupTests() async {
         expectEqual(spans?.spans, [], "the tap never delivered")
         let plan = try await RecordingMixer.mix(source: run.recording.rawURL, output: mixURL, fileType: .mp4, audioSettings: run.recording.audioSettings, tapSpans: spans) { _ in }
         try await RecordingMixer.verify(source: run.recording.rawURL, output: mixURL, plan: plan)
-        let marks = sources(try toneStrengths(mixURL, frequencies: [440, 1000]))
+        let marks = sources(try await toneStrengths(mixURL, frequencies: [440, 1000]))
         // A buffer the writer's input was not ready for is a splice in the tone: a block or two of either
         let inner = marks.dropFirst(5).dropLast(5)
         expect(inner.filter { $0 == "b" }.count >= inner.count - 2 && !inner.contains("-"), "the backup's sound all along: \(runs(marks))")
@@ -316,9 +316,9 @@ func backupTests() async {
         var titles = [String?]()
         for track in audio { titles.append(try await RecordingMixer.title(of: track)) }
         expectEqual(titles, ["System audio", "Microphone"], "two titled tracks")
-        let found = runs(sources(try toneStrengths(mixURL, frequencies: [440, 1000])))
+        let found = runs(sources(try await toneStrengths(mixURL, frequencies: [440, 1000])))
         expectEqual(found.map(\.source), ["t", "b", "t"], "the system audio track switches like the mix: \(found)")
-        let microphone = try toneStrengths(mixURL, track: 1, frequencies: [3000])[0]
+        let microphone = try await toneStrengths(mixURL, track: 1, frequencies: [3000])[0]
         expect(microphone.dropFirst(10).dropLast(10).allSatisfy { $0 > 0.002 }, "the microphone is there, on its own")
     }
 
@@ -347,7 +347,7 @@ func backupTests() async {
         expectClose(spans.spans.first?.start ?? 0, 1, within: 0.001, "the first from 1 s, where the file has it")
         let merged = tapURL.deletingLastPathComponent().appendingPathComponent("merged.m4a")
         try RecordingMixer.mergeSystemAudio(tap: tapURL, backup: backupURL, spans: spans, to: merged, settings: run.recording.audioSettings)
-        let found = runs(sources(try toneStrengths(merged, track: nil, frequencies: [440, 1000])))
+        let found = runs(sources(try await toneStrengths(merged, track: nil, frequencies: [440, 1000])))
         expectEqual(found.map(\.source), ["b", "t", "b", "t"], "the backup until the tap began, then where it was dead: \(found)")
         if found.count == 4 {
             expectClose(found[1].start, 1, within: 0.03, "the tap from 1 s")
@@ -383,7 +383,7 @@ func backupTests() async {
         expectEqual(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)),
                     ["Recording at K (recovered).mp4", "Recording at K (recovered, unmixed, 4 audio tracks).mp4"], "the folder afterwards, without either tap's spans")
         expect(lines.count == 1 && lines[0].contains("mixed now"), "the report: \(lines)")
-        let found = runs(sources(try toneStrengths(folder.appendingPathComponent("Recording at K (recovered).mp4"), frequencies: [440, 1000])))
+        let found = runs(sources(try await toneStrengths(folder.appendingPathComponent("Recording at K (recovered).mp4"), frequencies: [440, 1000])))
         // A file cut off by the kill ends each track where its last fragment did: past the tap's end the backup has it
         expectEqual(found.prefix(3).map(\.source), ["t", "b", "t"], "the outage taken from the backup: \(found)")
         if found.count >= 3 {
@@ -518,5 +518,62 @@ func backupTests() async {
             try await RecordingMixer.verify(source: sepRun.recording.rawURL, output: shortMic, plan: sepPlan)
         }
         expect(rejected.contains("microphone"), "the reason names the microphone track: \(rejected)")
+    }
+
+    await test("backup: mergeSystemAudio handles Opus and FLAC of odd lengths, 0-length tap with valid backup, and negative alignment shift") {
+        let folder = try Suite.folder("backup-merge-edge-cases")
+        // 1. Odd non-4096-multiple length (~2.083 s = 100,000 frames) for Opus .caf and FLAC .caf/.flac
+        let oddFrames = 100_000
+        let tap440 = (0..<oddFrames).map { i -> Float in
+            let t = Double(i) / 48000
+            return (t >= 0.8 && t < 1.3) ? 0 : Float(0.2 * sin(2 * Double.pi * 440 * t))
+        }
+        let backup1000 = (0..<oddFrames).map { i -> Float in
+            let t = Double(i) / 48000
+            return Float(0.2 * sin(2 * Double.pi * 1000 * t))
+        }
+        let spans = TapSpans([.init(start: 0, end: 0.8), .init(start: 1.3, end: 3)])
+        for format in [AudioFormat.opus, .flac] {
+            let settings = MovieWriter.audioSettings(format: format.rawValue, quality: 128, videoFormat: nil)
+            let ext = format.packageFileEnding
+            let tapURL = try TestPackage.write(tap440, to: folder.appendingPathComponent("odd-tap-\(format.rawValue).\(ext)"), settings: settings)
+            let backupURL = try TestPackage.write(backup1000, to: folder.appendingPathComponent("odd-backup-\(format.rawValue).\(ext)"), settings: settings)
+            let merged = folder.appendingPathComponent("odd-merged-\(format.rawValue).\(ext)")
+            let segments = try RecordingMixer.mergeSystemAudio(tap: tapURL, backup: backupURL, spans: spans, to: merged, settings: settings)
+            expectEqual(segments.map(\.source), [.tap, .backup, .tap], "\(format): switched to backup during outage")
+            let found = runs(sources(try await toneStrengths(merged, track: nil, frequencies: [440, 1000])))
+            expectEqual(found.map(\.source), ["t", "b", "t"], "\(format): merged audio holds tap, backup, tap: \(found)")
+        }
+
+        // 2. 0-length tap + valid backup -> merged cleanly from backup
+        let emptyTap = folder.appendingPathComponent("empty-tap.caf")
+        let emptyFile = try AVAudioFile(forWriting: emptyTap, settings: TestPackage.float, commonFormat: .pcmFormatFloat32, interleaved: false)
+        emptyFile.close()
+        let validBackup = try TestPackage.write(backup1000, to: folder.appendingPathComponent("valid-backup.caf"), settings: TestPackage.float)
+        let mergedEmpty = folder.appendingPathComponent("merged-empty-tap.caf")
+        let emptySegments = try RecordingMixer.mergeSystemAudio(tap: emptyTap, backup: validBackup, spans: TapSpans([]), to: mergedEmpty, settings: TestPackage.float)
+        expectEqual(emptySegments.map(\.source), [.backup], "0-length tap uses backup throughout")
+        let emptyMergedSamples = try TestPackage.samples(of: mergedEmpty)
+        expectEqual(emptyMergedSamples.count / 2, oddFrames, "merged output has full backup length")
+
+        // 3. Negative alignment shift: tap is 40 ms EARLIER than backup (shift < 0)
+        let sound = TestSound(seconds: 6, clicks: [3 * 48000])
+        let negShift = 1920 // 40 ms earlier
+        let totalFrames = 6 * 48000
+        let earlyTapSamples = (0..<totalFrames).map { sound.samples[$0 + TestSound.lead] }
+        let lateBackupSamples = (0..<totalFrames).map { sound.samples[$0 - negShift + TestSound.lead] }
+        let earlyTapURL = try TestPackage.write(earlyTapSamples, to: folder.appendingPathComponent("neg-tap.caf"), settings: TestPackage.float)
+        let lateBackupURL = try TestPackage.write(lateBackupSamples, to: folder.appendingPathComponent("neg-backup.caf"), settings: TestPackage.float)
+        let mergedNeg = folder.appendingPathComponent("neg-merged.caf")
+        let negSegments = try RecordingMixer.mergeSystemAudio(tap: earlyTapURL, backup: lateBackupURL, spans: TapSpans([.init(start: 0, end: 6)]), to: mergedNeg, settings: TestPackage.float)
+        expectEqual(negSegments.map(\.source), [.tap], "negative shift: tap used throughout")
+        let negOut = try TestPackage.samples(of: mergedNeg)
+        let negMono = stride(from: 0, to: negOut.count, by: 2).map { negOut[$0] }
+        let inOut = clicks(in: negMono, from: 2.8, to: 3.3)
+        expectEqual(inOut.count, 1, "negative shift: click appears once")
+        if let click = inOut.first {
+            // Backup has the click at 3.04 s, so tap shifted later by 40 ms lands on backup's timeline at 3.04 s
+            expectClose(click.time, 3.0 + Double(negShift) / 48000, within: 0.002, "negative shift: tap moved onto backup's timeline")
+        }
     }
 }

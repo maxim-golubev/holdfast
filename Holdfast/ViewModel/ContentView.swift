@@ -98,6 +98,7 @@ struct TileButtonStyle: ButtonStyle {
 
 // The running countdown, kept outside the view so a pending start can be cancelled from anywhere
 private var countdownTimer: Timer?
+private var countdownActive = false
 
 struct CountdownView: View {
     @State var countdownValue: Int = 0
@@ -120,20 +121,21 @@ struct CountdownView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
             .help("Cancel the recording that is about to start")
         }
         .foregroundStyle(.white)
         .frame(width: 120, height: 120)
         .background(Color.mypurple.environment(\.colorScheme, .dark))
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .onAppear{
+        .onAppear {
+            guard countdownActive, countdownPanel.isVisible else { return }
             countdownTimer?.invalidate()
-            countdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { timer in
+            let timer = Timer(timeInterval: 1.0, repeats: true) { timer in
                 // The panel is the countdown: once it is closed, by whatever closed it, nothing is started
-                guard countdownPanel.isVisible else {
+                guard countdownActive, countdownPanel.isVisible else {
                     timer.invalidate()
                     if countdownTimer === timer { countdownTimer = nil }
+                    countdownActive = false
                     return
                 }
                 if countdownValue > 1 {
@@ -141,10 +143,13 @@ struct CountdownView: View {
                 } else {
                     timer.invalidate()
                     countdownTimer = nil
+                    countdownActive = false
                     countdownPanel.close()
                     atEnd()
                 }
             }
+            RunLoop.main.add(timer, forMode: .common)
+            countdownTimer = timer
         }
     }
 }
@@ -223,6 +228,7 @@ extension AppDelegate {
         } else {
             mainPanel.center()
         }
+        ScreenSharingPrivacy.apply(to: mainPanel)
         mainPanel.makeKeyAndOrderFront(self)
     }
 
@@ -241,6 +247,7 @@ extension AppDelegate {
         let screenshotWindow = ScreenshotWindow(contentRect: screen.frame, backing: .buffered, defer: false, size: size, force: noPanel)
         screenshotWindow.title = "Area Selector"
         screenshotWindow.identifier = .areaSelector
+        ScreenSharingPrivacy.apply(to: screenshotWindow)
         screenshotWindow.orderFrontRegardless()
         if !noPanel {
             // Centred, a little above the Dock, and as large as its content
@@ -262,6 +269,7 @@ extension AppDelegate {
             areaPanel.isReleasedWhenClosed = false
             areaPanel.titlebarAppearsTransparent = true
             areaPanel.isMovableByWindowBackground = true
+            ScreenSharingPrivacy.apply(to: areaPanel)
             areaPanel.orderFront(self)
             // The hotkey, the script command and the main panel do not activate the app, and Esc must not go to
             // the app in front
@@ -275,7 +283,7 @@ extension AppDelegate {
     func showAreaOverlay(around rect: NSRect, border: CGFloat) {
         let frame = NSRect(x: Int(rect.origin.x - border), y: Int(rect.origin.y - border),
                            width: Int(rect.width + 2 * border), height: Int(rect.height + 2 * border))
-        let window = NSWindow(contentRect: frame, styleMask: [.fullSizeContentView], backing: .buffered, defer: false)
+        let window = ClosingWindow(contentRect: frame, styleMask: [.fullSizeContentView], backing: .buffered, defer: false)
         window.hasShadow = false
         window.level = .screenSaver
         window.ignoresMouseEvents = true
@@ -286,14 +294,16 @@ extension AppDelegate {
         window.identifier = .areaOverlay
         window.backgroundColor = NSColor.clear
         window.contentView = NSHostingView(rootView: DashWindow())
+        ScreenSharingPrivacy.apply(to: window)
         window.orderFront(self)
     }
 
     /// Cancels a countdown that has not started its recording yet. Returns false if no countdown was running.
     @discardableResult
     func cancelCountdown() -> Bool {
-        guard let timer = countdownTimer else { return false }
-        timer.invalidate()
+        guard countdownActive || countdownTimer != nil || countdownPanel.isVisible else { return false }
+        countdownActive = false
+        countdownTimer?.invalidate()
         countdownTimer = nil
         for w in NSApp.windows(.countdownPanel, .areaOverlay) { w.close() }
         return true
@@ -311,11 +321,15 @@ extension AppDelegate {
         if countdown == 0 {
             action()
         } else {
+            countdownTimer?.invalidate()
+            countdownTimer = nil
+            countdownActive = true
             let contentView = NSHostingView(rootView: CountdownView(countdownValue: countdown, atEnd: action))
             let size = contentView.fittingSize
             let frame = NSRect(x: screen.frame.midX - size.width / 2, y: screen.frame.midY - size.height / 2, width: size.width, height: size.height)
             countdownPanel.contentView = contentView
             countdownPanel.setFrame(frame, display: true)
+            ScreenSharingPrivacy.apply(to: countdownPanel)
             countdownPanel.makeKeyAndOrderFront(self)
         }
     }
@@ -349,6 +363,7 @@ extension AppDelegate {
         // Without a Dock icon the app is often not active (the trimmer after a recording, a script command): the
         // window must come to the front and take the keyboard
         NSApp.activate()
+        ScreenSharingPrivacy.apply(to: window)
         window.makeKeyAndOrderFront(self)
         window.orderFrontRegardless()
         return window
@@ -371,11 +386,23 @@ extension AppDelegate {
     }
 }
 
-/// A window that drops its SwiftUI hosting view on close so its view model is freed immediately
+extension NSWindow {
+    /// Drops `contentView` on the next turn of the main queue so any action, sheet, or completion handler running
+    /// inside `close()` unwinds first. Does nothing if the window was reopened or given new content since.
+    func clearContentAsync() {
+        guard let closing = contentView else { return }
+        DispatchQueue.main.async { [weak self, weak closing] in
+            guard let self, let closing, !self.isVisible, self.contentView === closing else { return }
+            self.contentView = nil
+        }
+    }
+}
+
+/// A window that drops its SwiftUI hosting view asynchronously on close so its view model is freed cleanly
 final class ClosingWindow: NSWindow {
     override func close() {
         super.close()
-        contentView = nil
+        clearContentAsync()
     }
 }
 
@@ -389,7 +416,7 @@ final class MainPanel: NSPanel {
     }
     override func close() {
         super.close()
-        contentView = nil
+        clearContentAsync()
     }
 }
 
@@ -400,5 +427,12 @@ final class CountdownPanel: NSPanel {
     }
     override var canBecomeKey: Bool {
         return true
+    }
+    override func close() {
+        countdownActive = false
+        countdownTimer?.invalidate()
+        countdownTimer = nil
+        super.close()
+        clearContentAsync()
     }
 }

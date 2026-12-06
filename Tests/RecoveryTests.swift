@@ -243,4 +243,85 @@ func recoveryTests() async {
         expect(!FileManager.default.fileExists(atPath: orphanTap.path) && !FileManager.default.fileExists(atPath: orphanCall.path), "orphaned spans cleaned up")
         expect(store.leftovers().isEmpty && recovered.cleared == [RecordingFolders.standard(folder.path)], "folder is clean afterwards")
     }
+
+    await test("Recovery: failed mid-merge .qma reports merge failure and preserves spans; standalone audio-only tap leftovers keep spans") {
+        let folder = try Suite.folder("recovery-qma-failed-merge")
+        let garbage = Data(repeating: 7, count: 4096)
+
+        // Case 1: closed `.qma` mid-merge with corrupt `sys.m4a` -> merge fails, report says so, spans preserved
+        let badClosed = folder.appendingPathComponent("Recording at BadClosed.qma")
+        try FileManager.default.createDirectory(at: badClosed, withIntermediateDirectories: false)
+        try QmaInfo(format: "m4a", encoder: "aac", exportMP3: false).write(package: badClosed)
+        try garbage.write(to: badClosed.appendingPathComponent("sys.m4a"))
+        try TestMovie.writeAudio(to: badClosed.appendingPathComponent("sys-backup.m4a"), seconds: 2) { _ in 0.25 }
+        try toneFile(badClosed.appendingPathComponent("mic.m4a"), seconds: 2)
+        try Data("partial".utf8).write(to: badClosed.appendingPathComponent("sys.mixing.m4a"))
+        let badClosedSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at BadClosed").path)
+        try TapSpans.line(alive: 0).write(to: badClosedSpans, atomically: true, encoding: .utf8)
+
+        // Case 2: `.recording.qma` with corrupt `sys.m4a` + valid `sys-backup.m4a` + valid `mic.m4a` + spans
+        let badRaw = folder.appendingPathComponent("Recording at BadRaw.recording.qma")
+        try FileManager.default.createDirectory(at: badRaw, withIntermediateDirectories: false)
+        try QmaInfo(format: "m4a", encoder: "aac", exportMP3: false).write(package: badRaw)
+        try garbage.write(to: badRaw.appendingPathComponent("sys.m4a"))
+        try TestMovie.writeAudio(to: badRaw.appendingPathComponent("sys-backup.m4a"), seconds: 2) { _ in 0.25 }
+        try toneFile(badRaw.appendingPathComponent("mic.m4a"), seconds: 2)
+        let badRawSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at BadRaw").path)
+        try TapSpans.line(alive: 0).write(to: badRawSpans, atomically: true, encoding: .utf8)
+
+        // Case 3: standalone audio-only tap leftovers (backup sorts before tap!) + spans
+        let standaloneTap = folder.appendingPathComponent("Recording at Solo.recording.m4a")
+        let standaloneBackup = folder.appendingPathComponent("Recording at Solo (system audio backup).recording.m4a")
+        let standaloneCall = folder.appendingPathComponent("Recording at Solo (call audio).recording.m4a")
+        try toneFile(standaloneTap, seconds: 2)
+        try toneFile(standaloneBackup, seconds: 2)
+        try toneFile(standaloneCall, seconds: 2)
+        let soloSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at Solo").path)
+        let soloCallSpans = RecordingFileStore.callSpansURL(base: folder.appendingPathComponent("Recording at Solo").path)
+        try TapSpans.line(alive: 0).write(to: soloSpans, atomically: true, encoding: .utf8)
+        try TapSpans.line(alive: 0).write(to: soloCallSpans, atomically: true, encoding: .utf8)
+
+        let search = RecordingRecovery.search(current: folder.path, remembered: [])
+        let recovered = await RecordingRecovery.recover(folders: search.found, audioSettings: settings) { _ in }
+        expect(recovered.message.contains("merging its system audio failed") && recovered.message.contains("sys-backup.m4a"),
+               "closed mid-merge failure explicitly reported: \(recovered.message)")
+        expect(!recovered.message.contains("its incomplete temporary file was cleaned up"),
+               "does not misreport failed merge as cleaned up: \(recovered.message)")
+        expect(FileManager.default.fileExists(atPath: badClosedSpans.path), "closed failed-merge spans survive recover(folders:)")
+        expect(FileManager.default.fileExists(atPath: badRawSpans.path), ".recording.qma failed-merge spans survive rename + post-recovery scan")
+        expect(FileManager.default.fileExists(atPath: soloSpans.path) && FileManager.default.fileExists(atPath: soloCallSpans.path),
+               "standalone audio-only unmerged backup keeps its spans even though backup sorts before tap")
+        // A second launch's search must not flag any of these three sets of spans as orphaned
+        let nextLaunch = RecordingRecovery.search(current: folder.path, remembered: [])
+        expect(nextLaunch.orphanedSpans.isEmpty, "next launch search preserves all unmerged spans: \(nextLaunch.orphanedSpans.map(\.lastPathComponent))")
+        expect(RecordingFileStore(directory: folder.path).orphanedSpans().isEmpty, "store.orphanedSpans() also preserves all unmerged spans")
+    }
+
+    await test("Recovery: mid-merge .qma with FLAC and Opus packages merges cleanly with configured audioQuality") {
+        let folder = try Suite.folder("recovery-qma-flac-opus")
+        for format in [AudioFormat.flac, .opus] {
+            let pkg = folder.appendingPathComponent("Recording at \(format.rawValue).qma")
+            try FileManager.default.createDirectory(at: pkg, withIntermediateDirectories: false)
+            let ext = format.packageFileEnding
+            let fmtSettings = MovieWriter.audioSettings(format: format.rawValue, quality: 192, videoFormat: nil)
+            try QmaInfo(format: ext, encoder: format.rawValue, exportMP3: false).write(package: pkg)
+            try TestMovie.writeAudio(to: pkg.appendingPathComponent("sys.\(ext)"), seconds: 2.2, settings: fmtSettings) { $0 >= 0.7 && $0 < 1.4 ? 0 : 0.2 }
+            try TestMovie.writeAudio(to: pkg.appendingPathComponent("sys-backup.\(ext)"), seconds: 2.2, settings: fmtSettings) { _ in 0.25 }
+            try TestMovie.writeAudio(to: pkg.appendingPathComponent("mic.\(ext)"), seconds: 2.2, settings: fmtSettings) { _ in 0.1 }
+            try Data("partial".utf8).write(to: pkg.appendingPathComponent("sys.mixing.\(ext)"))
+            let spans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at \(format.rawValue)").path)
+            try (TapSpans.line(alive: 0) + TapSpans.line(dead: 0.7) + TapSpans.line(alive: 1.4)).write(to: spans, atomically: true, encoding: .utf8)
+        }
+        let search = RecordingRecovery.search(current: folder.path, remembered: [])
+        let recovered = await RecordingRecovery.recover(folders: search.found, audioSettings: settings, audioQuality: 192) { _ in }
+        for format in [AudioFormat.flac, .opus] {
+            let pkg = folder.appendingPathComponent("Recording at \(format.rawValue).qma")
+            let ext = format.packageFileEnding
+            expect(FileManager.default.fileExists(atPath: pkg.appendingPathComponent("sys-tap.\(ext)").path), "\(format): tap kept after mid-merge recovery")
+            expect(try TestMovie.level(of: pkg.appendingPathComponent("sys.\(ext)"), from: 0.85, to: 1.25) > 0.1, "\(format): outage filled from backup")
+            let spans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at \(format.rawValue)").path)
+            expect(!FileManager.default.fileExists(atPath: spans.path), "\(format): spans removed after successful merge")
+        }
+        expectEqual(recovered.cleared, [RecordingFolders.standard(folder.path)], "folder cleared after FLAC/Opus mid-merge recovery")
+    }
 }

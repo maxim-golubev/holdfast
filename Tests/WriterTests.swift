@@ -651,4 +651,224 @@ func writerTests() async {
         _ = try await mp4Alpha.close()
         expect(mp4Alpha.failures.isEmpty, "mp4 with withAlpha succeeds (falls back to non-alpha HEVC): \(mp4Alpha.failures)")
     }
+
+    await test("Writer: peak(of:) rejects unpacked or malformed bytesPerSample and decodes 24-bit unpacked PCM") {
+        func makeCustomPCM(flags: AudioFormatFlags, bits: UInt32, bytesPerFrame: UInt32, channels: UInt32, buffers: [Data], frames: Int) throws -> CMSampleBuffer {
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: flags,
+                mBytesPerPacket: bytesPerFrame,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: bytesPerFrame,
+                mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0
+            )
+            var desc: CMAudioFormatDescription?
+            let st1 = CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &desc)
+            guard st1 == noErr, let formatDesc = desc else { throw TestError("format desc \(st1)") }
+            var out: CMSampleBuffer?
+            var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: time(0), decodeTimeStamp: .invalid)
+            if bytesPerFrame == 0 {
+                let totalBytes = buffers.first?.count ?? 16
+                var block: CMBlockBuffer?
+                let stB = CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: totalBytes, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: totalBytes, flags: 0, blockBufferOut: &block)
+                guard stB == noErr, let block else { throw TestError("block create \(stB)") }
+                _ = CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: totalBytes)
+                let st2 = CMSampleBufferCreate(allocator: nil, dataBuffer: block, dataReady: true, makeDataReadyCallback: nil, refcon: nil, formatDescription: formatDesc, sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &out)
+                guard st2 == noErr, let created = out else { throw TestError("sample create \(st2)") }
+                return created
+            }
+            let st2 = CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: formatDesc, sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &out)
+            guard st2 == noErr, let created = out else { throw TestError("sample create \(st2)") }
+            let list = AudioBufferList.allocate(maximumBuffers: buffers.count)
+            defer { free(list.unsafeMutablePointer) }
+            var allocations = [UnsafeMutableRawPointer]()
+            defer { allocations.forEach { $0.deallocate() } }
+            let interleaved = (flags & kAudioFormatFlagIsNonInterleaved) == 0
+            for (index, data) in buffers.enumerated() {
+                let ptr = UnsafeMutableRawPointer.allocate(byteCount: max(1, data.count), alignment: 4)
+                allocations.append(ptr)
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress, !data.isEmpty { ptr.copyMemory(from: base, byteCount: data.count) }
+                }
+                list[index] = AudioBuffer(mNumberChannels: interleaved ? channels : 1, mDataByteSize: UInt32(data.count), mData: ptr)
+            }
+            let st3 = CMSampleBufferSetDataBufferFromAudioBufferList(created, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, bufferList: list.unsafePointer)
+            guard st3 == noErr else { throw TestError("set data \(st3)") }
+            return created
+        }
+
+        // Unpacked int16 (16-bit samples in 4-byte slots): must fall back to 1 instead of striding across padding
+        let unpacked16 = try makeCustomPCM(flags: kAudioFormatFlagIsSignedInteger, bits: 16, bytesPerFrame: 4, channels: 1, buffers: [Data(count: 16)], frames: 4)
+        expectEqual(MovieWriter.peak(of: unpacked16), 1, "unpacked int16 falls back to 1")
+        // Unpacked float32 (bytesPerFrame = 8) and int32 (bytesPerFrame = 8): must fall back to 1
+        let unpackedF32 = try makeCustomPCM(flags: kAudioFormatFlagIsFloat, bits: 32, bytesPerFrame: 8, channels: 1, buffers: [Data(count: 32)], frames: 4)
+        expectEqual(MovieWriter.peak(of: unpackedF32), 1, "unpacked float32 falls back to 1")
+        let unpackedI32 = try makeCustomPCM(flags: kAudioFormatFlagIsSignedInteger, bits: 32, bytesPerFrame: 8, channels: 1, buffers: [Data(count: 32)], frames: 4)
+        expectEqual(MovieWriter.peak(of: unpackedI32), 1, "unpacked int32 falls back to 1")
+        // Malformed bytesPerFrame = 0 or non-divisible interleaved frame size: must fall back to 1
+        let zeroStride = try makeCustomPCM(flags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, bits: 32, bytesPerFrame: 0, channels: 1, buffers: [Data(count: 16)], frames: 4)
+        expectEqual(MovieWriter.peak(of: zeroStride), 1, "mBytesPerFrame == 0 falls back to 1")
+        let oddInterleaved = try makeCustomPCM(flags: kAudioFormatFlagIsSignedInteger, bits: 16, bytesPerFrame: 5, channels: 2, buffers: [Data(count: 20)], frames: 4)
+        expectEqual(MovieWriter.peak(of: oddInterleaved), 1, "non-divisible interleaved mBytesPerFrame falls back to 1")
+
+        // Valid 24-bit unpacked 4-byte low-aligned and high-aligned
+        let lowZero = try makeCustomPCM(flags: kAudioFormatFlagIsSignedInteger, bits: 24, bytesPerFrame: 4, channels: 1, buffers: [Data(count: 8)], frames: 2)
+        expectEqual(MovieWriter.peak(of: lowZero), 0, "int24 4-byte low-aligned zeros report 0")
+        var lowVal: Int32 = 0x0040_0000
+        let lowSig = try makeCustomPCM(flags: kAudioFormatFlagIsSignedInteger, bits: 24, bytesPerFrame: 4, channels: 1, buffers: [Data(bytes: &lowVal, count: 4)], frames: 1)
+        expectClose(Double(MovieWriter.peak(of: lowSig)), 0.5, within: 0.001, "int24 4-byte low-aligned peak = 0.5")
+
+        let highFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsAlignedHigh
+        let highZero = try makeCustomPCM(flags: highFlags, bits: 24, bytesPerFrame: 4, channels: 1, buffers: [Data(count: 8)], frames: 2)
+        expectEqual(MovieWriter.peak(of: highZero), 0, "int24 4-byte high-aligned zeros report 0")
+        var highVal: Int32 = 0x4000_0000
+        let highSig = try makeCustomPCM(flags: highFlags, bits: 24, bytesPerFrame: 4, channels: 1, buffers: [Data(bytes: &highVal, count: 4)], frames: 1)
+        expectClose(Double(MovieWriter.peak(of: highSig)), 0.5, within: 0.001, "int24 4-byte high-aligned peak = 0.5")
+    }
+
+    await test("Writer: AppSettings.usesHEVC, frozen RecordingContext, and prepareVideo with HDR and MOV alpha") {
+        withSettings(["encoder": "h264", "recordHDR": false, "withAlpha": false]) {
+            expect(!AppSettings.usesHEVC, "H.264 SDR without alpha does not use HEVC")
+        }
+        withSettings(["encoder": "h264", "recordHDR": true, "withAlpha": false]) {
+            expect(AppSettings.usesHEVC, "HDR forces HEVC")
+        }
+        withSettings(["encoder": "h264", "recordHDR": false, "withAlpha": true]) {
+            expect(AppSettings.usesHEVC, "withAlpha forces HEVC")
+        }
+        withSettings(["encoder": "h265", "recordHDR": false, "withAlpha": false]) {
+            expect(AppSettings.usesHEVC, "H.265 encoder uses HEVC")
+        }
+
+        // Frozen on RecordingContext: mutating UserDefaults afterwards does not change the recording
+        let frozenFolder = try Suite.folder("writer-frozen-context").path
+        let frozen = withSettings(["encoder": "h264", "recordHDR": true, "withAlpha": false]) {
+            RecordingContext(audioOnly: false, recordMic: false, fastStart: false, saveDirectory: frozenFolder)
+        }
+        withSettings(["encoder": "h264", "recordHDR": false, "withAlpha": true]) {
+            expect(frozen.recordHDR, "frozen recordHDR stays true")
+            expect(!frozen.withAlpha, "frozen withAlpha stays false")
+            expect(frozen.usesHEVC, "frozen usesHEVC stays true")
+        }
+
+        // prepareVideo with HDR (even when encoder setting is h264) produces HEVC output
+        RecLog.lines = []
+        let hdrRun = try TestRecording(folder: "writer-hdr", microphone: false, settings: ["encoder": "h264", "recordHDR": true, "withAlpha": false, "videoFormat": "mp4"])
+        // Mutate settings before prepareVideo to prove prepareVideo uses frozen RecordingContext
+        try withSettings(["encoder": "h264", "recordHDR": false, "withAlpha": false]) {
+            try hdrRun.writer.prepareVideo(width: 320, height: 240)
+        }
+        hdrRun.writer.startCapturing()
+        try hdrRun.frame(0)
+        try hdrRun.frame(0.1)
+        _ = try await hdrRun.close()
+        expect(hdrRun.failures.isEmpty, "HDR recording closes cleanly: \(hdrRun.failures)")
+        expect(RecLog.lines.contains { $0.contains("H.265") }, "HDR logged H.265: \(RecLog.lines)")
+        let hdrTracks = try await AVURLAsset(url: hdrRun.recording.rawURL).loadTracks(withMediaType: .video)
+        let hdrDesc = try await require(hdrTracks.first, "HDR video track").load(.formatDescriptions).first
+        expectEqual(hdrDesc.map { CMFormatDescriptionGetMediaSubType($0) }, kCMVideoCodecType_HEVC, "HDR track uses HEVC")
+
+        // prepareVideo with MOV + withAlpha (even when encoder setting is h264) produces HEVC with Alpha
+        RecLog.lines = []
+        let alphaRun = try TestRecording(folder: "writer-mov-alpha", microphone: false, settings: ["encoder": "h264", "recordHDR": false, "withAlpha": true, "videoFormat": "mov"])
+        try withSettings(["encoder": "h264", "recordHDR": false, "withAlpha": false]) {
+            try alphaRun.writer.prepareVideo(width: 320, height: 240)
+        }
+        alphaRun.writer.startCapturing()
+        try alphaRun.frame(0)
+        try alphaRun.frame(0.1)
+        _ = try await alphaRun.close()
+        expect(alphaRun.failures.isEmpty, "MOV alpha recording closes cleanly: \(alphaRun.failures)")
+        expect(RecLog.lines.contains { $0.contains("H.265") }, "MOV alpha logged H.265: \(RecLog.lines)")
+        let alphaTracks = try await AVURLAsset(url: alphaRun.recording.rawURL).loadTracks(withMediaType: .video)
+        let alphaDesc = try require(try await require(alphaTracks.first, "alpha video track").load(.formatDescriptions).first, "alpha format desc")
+        expectEqual(CMFormatDescriptionGetMediaSubType(alphaDesc), kCMVideoCodecType_HEVC, "MOV alpha track uses HEVC")
+        let hasAlpha = CMFormatDescriptionGetExtension(alphaDesc, extensionKey: kCMFormatDescriptionExtension_ContainsAlphaChannel) as? Bool
+        expectEqual(hasAlpha, true, "MOV alpha track carries alpha channel")
+    }
+
+    await test("Writer: detachedCopy preserves both planes of a planar 420v CVPixelBuffer independently") {
+        var made: CVPixelBuffer?
+        let status = CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                         [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary, &made)
+        expectEqual(status, kCVReturnSuccess, "planar 420v pixel buffer created")
+        let source = try require(made, "planar source")
+        expect(CVPixelBufferIsPlanar(source), "source is planar")
+        expectEqual(CVPixelBufferGetPlaneCount(source), 2, "two planes (Y and CbCr)")
+
+        CVPixelBufferLockBaseAddress(source, [])
+        for plane in 0..<2 {
+            let fill: Int32 = plane == 0 ? 0x5A : 0xA5
+            if let base = CVPixelBufferGetBaseAddressOfPlane(source, plane) {
+                memset(base, fill, CVPixelBufferGetBytesPerRowOfPlane(source, plane) * CVPixelBufferGetHeightOfPlane(source, plane))
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
+
+        let desc = try CMVideoFormatDescription(imageBuffer: source)
+        let timing = CMSampleTimingInfo(duration: time(0.1), presentationTimeStamp: time(2), decodeTimeStamp: .invalid)
+        let sample = try CMSampleBuffer(imageBuffer: source, formatDescription: desc, sampleTiming: timing)
+        let copied = try require(MovieWriter.detachedCopy(of: sample), "detached planar copy")
+        let copyPixels = try require(copied.imageBuffer, "copy pixel buffer")
+        expect(copyPixels !== source, "copy owns a separate CVPixelBuffer")
+        expect(CVPixelBufferIsPlanar(copyPixels), "copy is planar")
+        expectEqual(CVPixelBufferGetPlaneCount(copyPixels), 2, "copy has two planes")
+
+        // Wipe the source buffer after copying to confirm the copy does not alias source memory
+        CVPixelBufferLockBaseAddress(source, [])
+        for plane in 0..<2 {
+            if let base = CVPixelBufferGetBaseAddressOfPlane(source, plane) {
+                memset(base, 0x00, CVPixelBufferGetBytesPerRowOfPlane(source, plane) * CVPixelBufferGetHeightOfPlane(source, plane))
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(source, [])
+
+        CVPixelBufferLockBaseAddress(copyPixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(copyPixels, .readOnly) }
+        for plane in 0..<2 {
+            let expected: UInt8 = plane == 0 ? 0x5A : 0xA5
+            let base = try require(CVPixelBufferGetBaseAddressOfPlane(copyPixels, plane), "plane \(plane) base")
+            let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(copyPixels, plane)
+            let height = CVPixelBufferGetHeightOfPlane(copyPixels, plane)
+            let widthBytes = CVPixelBufferGetWidthOfPlane(copyPixels, plane) * (plane == 0 ? 1 : 2)
+            var mismatch = false
+            for row in 0..<height {
+                let ptr = (base + row * bytesPerRow).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<widthBytes where ptr[col] != expected { mismatch = true; break }
+                if mismatch { break }
+            }
+            expect(!mismatch, "plane \(plane) bytes match 0x\(String(expected, radix: 16)) independently of source")
+        }
+    }
+
+    await test("Writer: finish() logs and reports AVAudioFile.write failure during audio-only trailing padding") {
+        let run = try TestRecording(folder: "writer-finish-pad-error", audioOnly: true, microphone: false, settings: ["recordWinSound": true, "audioFormat": "alac"], tap: true)
+        let writer = run.writer
+        try writer.prepareAudio()
+        writer.startCapturing()
+        // Write 0.5 s of tap audio and 1.5 s of backup audio so finish() must pad the tap's AVAudioFile from 0.5 s to 1.5 s
+        for index in 0..<15 {
+            let t = Double(index) * 0.1
+            if index < 5 {
+                let tap = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(t), amplitude: 0.2)
+                writer.write(CaptureSample(kind: .audio, buffer: tap, pts: run.at(t), arrival: run.at(t + 0.1)))
+            }
+            let bkp = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(t), amplitude: 0.2)
+            writer.write(CaptureSample(kind: .backupAudio, buffer: bkp, pts: run.at(t), arrival: run.at(t + 0.1)))
+        }
+        // Close the underlying system AVAudioFile before finish() so trailing silence padding throws a real write error
+        let systemOpt = Mirror(reflecting: writer).children.first { $0.label == "system" }?.value
+        let systemTrack = systemOpt.flatMap { Mirror(reflecting: $0).children.first { $0.label == "some" }?.value }
+        let systemFile = systemTrack.flatMap { track in
+            Mirror(reflecting: track).children.first { $0.label == "file" }?.value as? AVAudioFile
+        }
+        try require(systemFile, "system audio file").close()
+
+        RecLog.lines = []
+        let finished = writer.finish()
+        expect(finished.sessionStarted, "session had started")
+        expect(finished.finishError != nil, "finishError recorded when trailing padding write fails")
+        expect(RecLog.lines.contains { $0.contains("trailing padding could not be written") }, "padding error logged: \(RecLog.lines)")
+        expect(run.failures.isEmpty, "fail() is not fired again after isCapturing becomes false")
+    }
 }

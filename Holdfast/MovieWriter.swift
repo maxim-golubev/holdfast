@@ -82,6 +82,15 @@ final class MovieWriter {
         /// Small picture of the first frame, for the preview
         let frame: NSImage?
         let sessionStarted: Bool
+        /// First write error encountered while padding tracks during `finish()`, nil when none occurred
+        let finishError: String?
+
+        init(writer: AVAssetWriter?, frame: NSImage?, sessionStarted: Bool, finishError: String? = nil) {
+            self.writer = writer
+            self.frame = frame
+            self.sessionStarted = sessionStarted
+            self.finishError = finishError
+        }
     }
 
     /// How much of a recording an unclosed .mp4, .mov or .m4a file can be missing at its end
@@ -162,6 +171,8 @@ final class MovieWriter {
     /// Buffers left out because they end beyond the present, and ends the timeline did not take for that reason
     private var futureBuffers = 0
     private var futureEnds = 0
+    /// First write error encountered while padding tracks during `finish()` after `isCapturing` is false
+    private var finishError: String?
     /// Small picture of the recording's first frame for the preview. An image, not the frame: a frame as delivered
     /// holds one of the stream's surfaces, and a full-size copy would sit in memory for the whole recording.
     private var firstFrame: NSImage?
@@ -183,7 +194,8 @@ final class MovieWriter {
     // MARK: - Files and tracks
 
     /// Creates the video file and its tracks. When it throws, the caller discards what was created (`cancel`).
-    func prepareVideo(width: Int, height: Int) throws {
+    /// `usesHEVC` overrides `recording.usesHEVC` when the user accepts H.265 in the hardware-encoder warning.
+    func prepareVideo(width: Int, height: Int, usesHEVC: Bool? = nil) throws {
         // AVAssetWriterInput raises an exception, which ends the app, for a picture without width or height
         guard width >= 1, height >= 1 else {
             throw RecordingError(String(format: "The picture to record is %d x %d pixels: select a larger area.", width, height))
@@ -198,8 +210,8 @@ final class MovieWriter {
         // the recording: without them a .mp4 or .mov cannot be opened at all unless it was closed properly.
         // Closing the file normally turns it into an ordinary movie file.
         writer.movieFragmentInterval = MovieWriter.fragmentInterval
-        let encoderIsH265 = AppSettings.usesHEVC
         let recordHDR = recording.recordHDR
+        let encoderIsH265 = recordHDR || recording.withAlpha || (usesHEVC ?? recording.usesHEVC)
         let fps = AppSettings.captureFrameRate
         frameStep = CMTime(value: 1, timescale: CMTimeScale(max(100, 2 * fps)))
         let fpsMultiplier: Double = Double(fps)/8
@@ -218,7 +230,7 @@ final class MovieWriter {
         let bitrate = max(200000, Int(targetBitrate))
         RecLog.write("Video: \(width) x \(height), \(fps) fps, \(encoderIsH265 ? "H.265" : "H.264"), \(bitrate / 1000) kbit/s")
 
-        let useAlpha = AppSettings.withAlpha && !recordHDR && recording.videoFormat == .mov
+        let useAlpha = recording.withAlpha && !recordHDR && recording.videoFormat == .mov
         var videoSettings: [String: Any] = [
             AVVideoCodecKey: encoderIsH265 ? (useAlpha ? AVVideoCodecType.hevcWithAlpha : AVVideoCodecType.hevc) : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
@@ -655,7 +667,13 @@ final class MovieWriter {
     private func append(_ buffer: CMSampleBuffer, to input: AVAssetWriterInput) -> Bool {
         guard input.isReadyForMoreMediaData else { return false }
         if input.append(buffer) { return true }
-        fail(MovieWriter.writeFailure(writer?.error))
+        let message = MovieWriter.writeFailure(writer?.error)
+        if isCapturing {
+            fail(message)
+        } else {
+            RecLog.write("Trailing padding could not be appended: \(writer?.error?.localizedDescription ?? "Unknown error")")
+            if finishError == nil { finishError = message }
+        }
         return false
     }
 
@@ -880,21 +898,25 @@ final class MovieWriter {
     static func peak(of sample: CMSampleBuffer) -> Float {
         guard let asbd = sample.formatDescription?.audioStreamBasicDescription,
               asbd.mFormatID == kAudioFormatLinearPCM,
-              asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else { return 1 }
+              asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+              asbd.mBytesPerFrame > 0 else { return 1 }
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        guard isFloat != isSignedInt else { return 1 }
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         let bits = asbd.mBitsPerChannel
         let bytesPerSample: Int
         if isNonInterleaved {
             bytesPerSample = Int(asbd.mBytesPerFrame)
-        } else if asbd.mChannelsPerFrame > 0 {
+        } else if asbd.mChannelsPerFrame > 0, asbd.mBytesPerFrame % asbd.mChannelsPerFrame == 0 {
             bytesPerSample = Int(asbd.mBytesPerFrame / asbd.mChannelsPerFrame)
         } else {
             return 1
         }
-        let supported = (isFloat && bits == 32)
-            || (isSignedInt && (bits == 16 || bits == 32 || (bits == 24 && (bytesPerSample == 3 || bytesPerSample == 4))))
+        let supported = (isFloat && bits == 32 && bytesPerSample == 4)
+            || (isSignedInt && ((bits == 16 && bytesPerSample == 2)
+                                || (bits == 32 && bytesPerSample == 4)
+                                || (bits == 24 && (bytesPerSample == 3 || bytesPerSample == 4))))
         guard supported else { return 1 }
         let found = try? sample.withAudioBufferList { list, _ -> Float in
             var loudest: Float = 0
@@ -1068,7 +1090,13 @@ final class MovieWriter {
                 do {
                     try file.write(from: pcm)
                 } catch {
-                    fail(MovieWriter.writeFailure(error))
+                    let message = MovieWriter.writeFailure(error)
+                    if isCapturing {
+                        fail(message)
+                    } else {
+                        RecLog.write("\(track.name): trailing padding could not be written: \(error.localizedDescription)")
+                        if finishError == nil { finishError = message }
+                    }
                     return
                 }
             } else {
@@ -1208,6 +1236,7 @@ final class MovieWriter {
             cancel()
         }
         let frame = firstFrame
+        let finishError = self.finishError
         self.writer = nil
         videoInput = nil
         system = nil
@@ -1216,7 +1245,7 @@ final class MovieWriter {
         micInput = nil
         firstFrame = nil
         lastVideoFrame = nil
-        return Finished(writer: sessionStarted ? writer : nil, frame: frame, sessionStarted: sessionStarted)
+        return Finished(writer: sessionStarted ? writer : nil, frame: frame, sessionStarted: sessionStarted, finishError: finishError)
     }
 
     /// Where the tracks end when the recording stops: at the end of the video's last frame; without video (or

@@ -31,33 +31,49 @@ private func finishWithError(_ command: NSScriptCommand, code: Int = errOSAGener
     command.resumeExecution(withResult: nil)
 }
 
+/// Suspends `command`, fetches fresh screen/window content, rechecks `scriptCanStart`, runs `action`, and resumes
+/// with either the error message `action` returns or `nil` on success. Never leaves `command` suspended.
+private func runWithFreshContent(_ command: NSScriptCommand, action: @escaping @MainActor () -> String?) {
+    guard scriptCanStart(command) else { return }
+    command.suspendExecution()
+    ScreenContent.updateAvailableContent(onDenied: {
+        finishWithError(command, message: "Holdfast needs permission to record the screen.")
+    }) {
+        guard scriptCanStart(command) else {
+            command.resumeExecution(withResult: nil)
+            return
+        }
+        if let message = action() {
+            finishWithError(command, message: message)
+        } else {
+            command.resumeExecution(withResult: nil)
+        }
+    }
+}
+
 /// `record screen [number]`: that screen, or the screen selector without a number
 class selectScreen: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
         guard scriptCanStart(self) else { return nil }
-        let number = evaluatedArguments?["index"] as? Int
-        suspendExecution()
-        ScreenContent.updateAvailableContent { [self] in
-            guard scriptCanStart(self) else {
-                resumeExecution(withResult: nil)
-                return
-            }
+        guard let number = evaluatedArguments?["index"] as? Int else {
             closeAllWindow()
-            guard let number = number else {
-                AppDelegate.shared.chooseScreen()
-                resumeExecution(withResult: nil)
-                return
-            }
+            AppDelegate.shared.chooseScreen()
+            return nil
+        }
+        runWithFreshContent(self) {
+            closeAllWindow()
             let screens = ScreenContent.availableContent?.displays ?? []
+            guard !screens.isEmpty else {
+                return "No connected screen was found."
+            }
             guard screens.indices.contains(number - 1) else {
-                finishWithError(self, message: String(format: "There is no screen number %d. Screens are numbered from 1 to %d.", number, screens.count))
-                return
+                return String(format: "There is no screen number %d. Screens are numbered from 1 to %d.", number, screens.count)
             }
             let screen = screens[number - 1]
             AppDelegate.shared.createCountdownPanel(screen: screen) {
                 RecorderController.shared.start(type: .screen, display: screen, windows: nil, applications: nil)
             }
-            resumeExecution(withResult: nil)
+            return nil
         }
         return nil
     }
@@ -77,39 +93,30 @@ class selectArea: NSScriptCommand {
 class selectApps: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
         guard scriptCanStart(self) else { return nil }
-        let name = evaluatedArguments?["name"] as? String
-        suspendExecution()
-        ScreenContent.updateAvailableContent { [self] in
-            guard scriptCanStart(self) else {
-                resumeExecution(withResult: nil)
-                return
-            }
+        guard let name = evaluatedArguments?["name"] as? String else {
             closeAllWindow()
-            guard let name = name else {
-                AppDelegate.shared.chooseApplication()
-                resumeExecution(withResult: nil)
-                return
-            }
+            AppDelegate.shared.chooseApplication()
+            return nil
+        }
+        runWithFreshContent(self) {
+            closeAllWindow()
             guard let app = ScreenContent.availableContent?.applications.first(where: { $0.applicationName == name }) else {
-                finishWithError(self, message: String(format: "No running application is named \"%@\".", name))
-                return
+                return String(format: "No running application is named \"%@\".", name)
             }
             // The screens are those the named application has windows on
             let windows = ScreenContent.getWindows().filter { $0.owningApplication?.processID == app.processID }
             let screens = (ScreenContent.availableContent?.displays ?? []).filter { screen in windows.contains { NSIntersectsRect(screen.frame, $0.frame) } }
             guard let screen = screens.first else {
-                finishWithError(self, message: String(format: "\"%@\" has no window on screen to record.", name))
-                return
+                return String(format: "\"%@\" has no window on screen to record.", name)
             }
             guard screens.count == 1 else {
                 AppDelegate.shared.chooseApplication()
-                finishWithError(self, message: String(format: "\"%@\" has windows on more than one screen. Choose it in the selector.", name))
-                return
+                return String(format: "\"%@\" has windows on more than one screen. Choose it in the selector.", name)
             }
             AppDelegate.shared.createCountdownPanel(screen: screen) {
                 RecorderController.shared.start(type: .application, display: screen, windows: nil, applications: [app])
             }
-            resumeExecution(withResult: nil)
+            return nil
         }
         return nil
     }
@@ -122,49 +129,43 @@ class selectWindows: NSScriptCommand {
         guard scriptCanStart(self) else { return nil }
         let title = evaluatedArguments?["title"] as? String
         let appName = evaluatedArguments?["app"] as? String
-        suspendExecution()
-        ScreenContent.updateAvailableContent { [self] in
-            guard scriptCanStart(self) else {
-                resumeExecution(withResult: nil)
-                return
-            }
+        guard title != nil || appName != nil else {
             closeAllWindow()
-            guard title != nil || appName != nil else {
-                AppDelegate.shared.chooseWindow()
-                resumeExecution(withResult: nil)
-                return
-            }
+            AppDelegate.shared.chooseWindow()
+            return nil
+        }
+        runWithFreshContent(self) {
+            closeAllWindow()
             var windows = ScreenContent.getWindows()
             if let title { windows = windows.filter { $0.title == title } }
             if let appName { windows = windows.filter { $0.owningApplication?.applicationName == appName } }
+            let targetDescription: String
+            switch (title, appName) {
+            case let (t?, a?): targetDescription = "titled \"\(t)\" in application \"\(a)\""
+            case let (t?, nil): targetDescription = "titled \"\(t)\""
+            case let (nil, a?): targetDescription = "in application \"\(a)\""
+            case (nil, nil): targetDescription = "matching the request"
+            }
             guard let window = windows.first else {
-                let description: String
                 switch (title, appName) {
-                case let (t?, a?): description = "No window on screen is titled \"\(t)\" in application \"\(a)\"."
-                case let (t?, nil): description = "No window on screen is titled \"\(t)\"."
-                case let (nil, a?): description = "No window on screen belongs to application \"\(a)\"."
-                case (nil, nil): description = "No matching window on screen was found."
+                case let (nil, a?): return "No window on screen belongs to application \"\(a)\"."
+                default: return "No window on screen is \(targetDescription)."
                 }
-                finishWithError(self, message: description)
-                return
             }
             guard windows.count == 1 else {
                 AppDelegate.shared.chooseWindow()
-                let label = title.map { "titled \"\($0)\"" } ?? "in application \"\(appName ?? "")\""
-                finishWithError(self, message: "More than one window is \(label). Choose it in the selector.")
-                return
+                return "More than one window is \(targetDescription). Choose it in the selector."
             }
             let screens = (ScreenContent.availableContent?.displays ?? []).filter { NSIntersectsRect($0.frame, window.frame) }
             guard let screen = screens.first else {
-                finishWithError(self, message: String(format: "The window \"%@\" is on no connected screen.", window.title ?? ""))
-                return
+                return String(format: "The window \"%@\" is on no connected screen.", window.title ?? "")
             }
             // The countdown is shown where the pointer is when the window is there too
             let countdownScreen = ScreenContent.getSCDisplayWithMouse().flatMap { screens.contains($0) ? $0 : nil } ?? screen
             AppDelegate.shared.createCountdownPanel(screen: countdownScreen) {
                 RecorderController.shared.start(type: .window, display: screen, windows: [window], applications: nil)
             }
-            resumeExecution(withResult: nil)
+            return nil
         }
         return nil
     }
@@ -173,22 +174,15 @@ class selectWindows: NSScriptCommand {
 /// `record system audio [with microphone]`: starts at once, without a selector
 class recordAudio: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        guard scriptCanStart(self) else { return nil }
         // The "mic" argument applies to this recording only; the "recordMic" setting is left alone
         let mic = evaluatedArguments?["mic"] as? Bool
-        suspendExecution()
-        ScreenContent.updateAvailableContent { [self] in
-            guard scriptCanStart(self) else {
-                resumeExecution(withResult: nil)
-                return
-            }
+        runWithFreshContent(self) {
             guard let display = ScreenContent.getSCDisplayWithMouse() ?? ScreenContent.availableContent?.displays.first else {
-                finishWithError(self, message: "No display to record was found.")
-                return
+                return "No display to record was found."
             }
             closeAllWindow()
             RecorderController.shared.start(type: .systemaudio, display: display, windows: nil, applications: nil, recordMic: mic)
-            resumeExecution(withResult: nil)
+            return nil
         }
         return nil
     }

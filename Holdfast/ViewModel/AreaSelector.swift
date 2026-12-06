@@ -147,10 +147,7 @@ struct AreaSelector: View {
                 // go on serving it.
                 guard !NSApp.windows(.areaPanel).contains(where: { $0.isVisible }) else { return }
                 for w in NSApp.windows(.areaSelector) { w.close() }
-                if let monitor = keyMonitor {
-                    NSEvent.removeMonitor(monitor)
-                    keyMonitor = nil
-                }
+                ScreenshotWindow.stopKeyMonitor()
                 appDelegate.stopAreaSelectorMonitor()
             }
         }))
@@ -236,19 +233,18 @@ class ScreenshotOverlayView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        guard let window = self.window else { return }
         var selection = NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height).intersection(bounds)
         // The area last used on this display, as far as it is on it now: its resolution may have changed since
-        if !force, let name = self.window?.screen?.localizedName, let saved = ScreenContent.savedArea(forScreen: name)?.intersection(bounds),
+        if !force, let name = window.screen?.localizedName, let saved = ScreenContent.savedArea(forScreen: name)?.intersection(bounds),
            saved.width >= minimumSide, saved.height >= minimumSide {
             selection = saved
         }
         // Draws the mask, the area and its handles
         selectionRect = selection
-        if self.window != nil {
-            AppSettings.areaWidth = Int(selection.width)
-            AppSettings.areaHeight = Int(selection.height)
-            ScreenContent.screenArea = selection
-        }
+        AppSettings.areaWidth = Int(selection.width)
+        AppSettings.areaHeight = Int(selection.height)
+        ScreenContent.screenArea = selection
     }
 
      private func updateMaskLayer() {
@@ -455,7 +451,7 @@ final class AreaPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func close() {
         super.close()
-        contentView = nil
+        clearContentAsync()
     }
 }
 
@@ -482,7 +478,15 @@ class ScreenshotWindow: NSPanel {
 
     override func close() {
         super.close()
-        contentView = nil
+        clearContentAsync()
+    }
+
+    static func stopKeyMonitor() {
+        isResizing = false
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
     }
 
     /// Esc closes the selector only when the selector itself has focus (not a sheet, popover, or another window)
@@ -493,13 +497,9 @@ class ScreenshotWindow: NSPanel {
               key.attachedSheet == nil,
               !(key.childWindows?.contains(where: { $0.isVisible }) ?? false)
         else { return event }
-        isResizing = false
         for w in NSApp.windows(.areaSelector, .areaPanel) { w.close() }
         AppDelegate.shared.stopAreaSelectorMonitor()
-        if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
-        }
+        stopKeyMonitor()
         return nil
     }
 }

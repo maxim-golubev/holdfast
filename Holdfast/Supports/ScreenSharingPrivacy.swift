@@ -22,29 +22,41 @@ enum ScreenSharingPrivacy {
     static func start() {
         guard observers.isEmpty else { return }
         let center = NotificationCenter.default
-        // Occlusion, key, expose, and menu tracking catch newly visible windows and menus without polling on every UI event
+        // Occlusion, key, and menu tracking catch newly visible windows and menus synchronously without polling
+        // on every UI event; menu tracking also re-applies on the next turn for submenu and system menu windows.
         let names: [Notification.Name] = [
             NSWindow.didChangeOcclusionStateNotification,
             NSWindow.didBecomeKeyNotification,
-            NSWindow.didExposeNotification,
             NSMenu.didBeginTrackingNotification
         ]
         for name in names {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { apply() }
+            observers.append(center.addObserver(forName: name, object: nil, queue: nil) { notification in
+                let isMenu = notification.name == NSMenu.didBeginTrackingNotification
+                let update: @MainActor () -> Void = {
+                    apply()
+                    if isMenu {
+                        DispatchQueue.main.async { apply() }
+                    }
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(update)
+                } else {
+                    DispatchQueue.main.async(execute: update)
+                }
             })
         }
         apply()
     }
 
-    /// Brings every window in line with the setting. Cheap: a few windows, a property compared.
-    static func apply() {
-        let hide = !AppSettings.showDuringScreenSharing
-        // The cursor highlight and the magnifier are drawn to be in the picture (`CaptureSource.filter` takes them
-        // into every recording), so they are never hidden from a capture
-        for window in NSApp.windows where window !== mousePointer && window !== screenMagnifier {
-            if hide {
-                guard window.sharingType != .none else { continue }
+    /// Brings `window` in line with the setting. Must be called on the main thread right before ordering a window
+    /// front so it never flashes into screen sharing before notifications fire.
+    nonisolated static func apply(to window: NSWindow) {
+        MainActor.assumeIsolated {
+            // The cursor highlight and the magnifier are drawn to be in the picture (`CaptureSource.filter` takes them
+            // into every recording), so they are never hidden from a capture
+            guard window !== mousePointer && window !== screenMagnifier else { return }
+            if !AppSettings.showDuringScreenSharing {
+                guard window.sharingType != .none else { return }
                 window.sharingType = .none
                 hidden.add(window)
             } else if hidden.contains(window) {
@@ -52,5 +64,10 @@ enum ScreenSharingPrivacy {
                 hidden.remove(window)
             }
         }
+    }
+
+    /// Brings every window in line with the setting. Cheap: a few windows, a property compared.
+    static func apply() {
+        for window in NSApp.windows { apply(to: window) }
     }
 }

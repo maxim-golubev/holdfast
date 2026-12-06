@@ -141,8 +141,8 @@ enum AppSettings {
     /// 0.3 low, 0.7 medium, anything else high
     @Setting("videoQuality", default: 0.7) static var videoQuality: Double
     @Setting("recordHDR", default: false) static var recordHDR: Bool
-    /// HDR is only written as HEVC, whatever the encoder setting says
-    static var usesHEVC: Bool { encoder == .h265 || recordHDR }
+    /// HDR and alpha are only written as HEVC, whatever the encoder setting says
+    static var usesHEVC: Bool { recordHDR || withAlpha || encoder == .h265 }
     @Setting("encoder", default: Encoder.preferred) static var encoder: Encoder
     @Setting("videoFormat", default: .mp4) static var videoFormat: VideoFormat
     @Setting("withAlpha", default: false) static var withAlpha: Bool

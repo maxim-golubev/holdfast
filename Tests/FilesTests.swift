@@ -323,10 +323,21 @@ func filesTests() async {
         var parts = DateComponents()
         (parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second) = (2026, 6, 15, 12, 0, 0)
         let date = try require(Calendar.current.date(from: parts), "date")
-        let storeWithSlash = RecordingFileStore(directory: folder.path + "/")
+        let storeWithSlash = RecordingFileStore(directory: folder.path + "///")
         let expected = RecordingFileStore.basePath(directory: folder.path, prefix: prefix, date: date)
-        expectEqual(storeWithSlash.newBase(date: date, reserved: [expected]), expected + " (2)", "trailing slash does not bypass reserved check")
+        expectEqual(storeWithSlash.newBase(date: date, reserved: [expected]), expected + " (2)", "trailing slashes do not bypass reserved check")
         expectEqual(storeWithSlash.newBase(date: date, reserved: [RecordingFolders.standard(expected)]), expected + " (2)", "standardized reserved path also matches")
+        expectEqual(storeWithSlash.newFrameBase(date: date), RecordingFileStore.basePath(directory: folder.path, prefix: RecordingFileStore.framePrefix, date: date), "newFrameBase trims trailing slashes consistently")
+
+        // publishFree retries to a numbered name instead of failing when final destination is taken
+        let stagedMix = folder.appendingPathComponent("Recording at P.mixing.mp4")
+        let takenFinal = folder.appendingPathComponent("Recording at P.mp4")
+        try Data("existing".utf8).write(to: takenFinal)
+        try Data("verified mix".utf8).write(to: stagedMix)
+        let published = try RecordingFileStore.publishFree(stagedMix, base: folder.appendingPathComponent("Recording at P").path, label: nil, ending: "mp4")
+        expectEqual(published.lastPathComponent, "Recording at P (2).mp4", "publishFree picks a free numbered name on collision")
+        expectEqual(try Data(contentsOf: published), Data("verified mix".utf8), "verified mix preserved")
+        expectEqual(try Data(contentsOf: takenFinal), Data("existing".utf8), "existing file untouched")
 
         let tap = folder.appendingPathComponent("sys.m4a")
         let merged = folder.appendingPathComponent("sys.mixing.m4a")
@@ -340,5 +351,54 @@ func filesTests() async {
         expectEqual(try Data(contentsOf: keptTap), Data("original tap".utf8), "original tap preserved at keptTap")
         expectEqual(try Data(contentsOf: backup), Data("backup audio".utf8), "backup preserved when keepSources is true")
         expect(!FileManager.default.fileExists(atPath: merged.path), "staging file moved into place")
+    }
+
+    await test("Leftovers: Leftover.Kind distinguishes recording, mix, and packageMidMerge; orphanedSpans protects unmerged backups") {
+        let folder = try Suite.folder("leftover-kind-spans")
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Recording at A.recording.mp4"))
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Recording at B.mixing.mp4"))
+        let midPkg = folder.appendingPathComponent("Recording at C.qma")
+        try FileManager.default.createDirectory(at: midPkg, withIntermediateDirectories: false)
+        try Data("x".utf8).write(to: midPkg.appendingPathComponent("sys.mixing.m4a"))
+
+        // Closed .qma with unmerged sys-backup.m4a (e.g. unclosed mic or failed merge) must protect its spans
+        let unmergedPkg = folder.appendingPathComponent("Recording at D.qma")
+        try FileManager.default.createDirectory(at: unmergedPkg, withIntermediateDirectories: false)
+        try QmaInfo(format: "m4a", encoder: "aac", exportMP3: false).write(package: unmergedPkg)
+        try Data("x".utf8).write(to: unmergedPkg.appendingPathComponent("sys-backup.m4a"))
+        let unmergedPkgSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at D").path)
+        try TapSpans.line(alive: 0).write(to: unmergedPkgSpans, atomically: true, encoding: .utf8)
+
+        // Merged .qma (has both sys-backup.m4a and sys-tap.m4a) does NOT need spans any more
+        let mergedPkg = folder.appendingPathComponent("Recording at E.qma")
+        try FileManager.default.createDirectory(at: mergedPkg, withIntermediateDirectories: false)
+        try QmaInfo(format: "m4a", encoder: "aac", exportMP3: false).write(package: mergedPkg)
+        try Data("x".utf8).write(to: mergedPkg.appendingPathComponent("sys-backup.m4a"))
+        try Data("x".utf8).write(to: mergedPkg.appendingPathComponent("sys-tap.m4a"))
+        let mergedPkgSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at E").path)
+        try TapSpans.line(alive: 0).write(to: mergedPkgSpans, atomically: true, encoding: .utf8)
+
+        // Standalone closed audio backup without (system audio tap) protects its spans
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Recording at F (system audio backup).m4a"))
+        let standaloneSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at F").path)
+        try TapSpans.line(alive: 0).write(to: standaloneSpans, atomically: true, encoding: .utf8)
+
+        // Standalone with (system audio tap) present is already merged -> spans are orphaned
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Recording at G (system audio backup).m4a"))
+        try Data("x".utf8).write(to: folder.appendingPathComponent("Recording at G (system audio tap).m4a"))
+        let mergedStandaloneSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at G").path)
+        try TapSpans.line(alive: 0).write(to: mergedStandaloneSpans, atomically: true, encoding: .utf8)
+
+        let scan = try require(RecordingFileStore(directory: folder.path).scan(), "single-pass scan")
+        let kinds = Dictionary(uniqueKeysWithValues: scan.leftovers.map { ($0.url.lastPathComponent, $0.kind) })
+        expectEqual(kinds, [
+            "Recording at A.recording.mp4": .recording,
+            "Recording at B.mixing.mp4": .mix,
+            "Recording at C.qma": .packageMidMerge,
+        ], "leftover kinds classified cleanly")
+        expectEqual(Set(scan.orphanedSpans.map(\.lastPathComponent)), [
+            "Recording at E.tap-alive.txt",
+            "Recording at G.tap-alive.txt",
+        ], "unmerged backups keep their spans; already-merged backups release them")
     }
 }

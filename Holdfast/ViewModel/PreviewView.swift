@@ -252,13 +252,13 @@ struct PreviewView: View {
     }
 }
 
-/// The preview's window. Subclasses `NSPanel` so it supports `.nonactivatingPanel` without stealing focus,
-/// and clears `contentView` on close so the window and its picture are freed.
+/// The preview's window. Subclasses `NSPanel` so it supports `.nonactivatingPanel` without stealing focus
+/// and clears `contentView` asynchronously on close.
 final class PreviewWindow: NSPanel {
     override var canBecomeKey: Bool { false }
     override func close() {
         super.close()
-        contentView = nil
+        clearContentAsync()
     }
 }
 

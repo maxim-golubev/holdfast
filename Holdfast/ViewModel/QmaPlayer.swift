@@ -11,7 +11,7 @@ import SwiftUI
 
 struct QmaPlayerView: View {
     @Binding var document: QmaPackage
-    let fileURL: URL
+    let fileURL: URL?
     @State private var overPlay: Bool = false
     @State private var overStop: Bool = false
     @State private var overSave: Bool = false
@@ -21,7 +21,8 @@ struct QmaPlayerView: View {
     var body: some View {
         ZStack(alignment: .top) {
             VisualEffectView().ignoresSafeArea()
-            VStack(spacing: 3) {
+            if fileURL != nil {
+                VStack(spacing: 3) {
                 PlayerSlider(percentage: $audioPlayerManager.progress, audioLength: $audioPlayerManager.audioLength){ editing in
                     if !editing {
                         let newTime = audioPlayerManager.progress * audioPlayerManager.audioLength
@@ -133,7 +134,7 @@ struct QmaPlayerView: View {
                     .help("Export")
                     .accessibilityLabel("Export")
                     .frame(width: 30, height: 30)
-                    .disabled(audioPlayerManager.exporting || audioPlayerManager.isExportPanelOpen)
+                    .disabled(!audioPlayerManager.isLoaded || audioPlayerManager.exporting || audioPlayerManager.isExportPanelOpen)
                     .onHover { hovering in overExport = hovering }
                 }
                 
@@ -141,25 +142,42 @@ struct QmaPlayerView: View {
                     volume("System Audio Volume", symbol: "speaker.wave.2.fill", value: $audioPlayerManager.sysVol)
                     volume("Microphone Volume", symbol: "mic.fill", value: $audioPlayerManager.micVol)
                 }
-            }.padding().padding(.top, -14)
+                }.padding().padding(.top, -14)
+            } else {
+                Text("No audio package file is open.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .onAppear {
-            do {
-                try audioPlayerManager.loadAudioFiles(package: fileURL, info: document.info)
-            } catch {
-                UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "The audio files of %@ could not be opened: %@", fileURL.lastPathComponent, error.localizedDescription))
+            if let fileURL { loadPackage(at: fileURL) }
+        }
+        .onChange(of: fileURL) { _, newURL in
+            guard let newURL else {
+                audioPlayerManager.reset()
+                return
+            }
+            if audioPlayerManager.isLoaded {
+                audioPlayerManager.updatePackageURL(newURL)
+            } else {
+                loadPackage(at: newURL)
             }
         }
         .background(WindowAccessor(onWindowOpen: { w in
-            guard let w = w else { return }
+            guard let w else { return }
             w.setContentSize(CGSize(width: 400, height: 100))
             w.isMovableByWindowBackground = true
             w.titlebarAppearsTransparent = true
-        }, onWindowActive: { w in
-            w?.titlebarAppearsTransparent = true
-        }, onWindowDeactivate: { w in
-            w?.titlebarAppearsTransparent = true
+            ScreenSharingPrivacy.apply(to: w)
         }, onWindowClose: { audioPlayerManager.reset() }))
+    }
+
+    private func loadPackage(at url: URL) {
+        do {
+            try audioPlayerManager.loadAudioFiles(package: url, info: document.info)
+        } catch {
+            UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "The audio files of %@ could not be opened: %@", url.lastPathComponent, error.localizedDescription))
+        }
     }
     
     /// The playing position in seconds, for accessibility: setting it seeks
@@ -357,6 +375,7 @@ class AudioPlayerManager: ObservableObject {
     @Published var shouldPlay: Bool = false
     @Published var exporting: Bool = false
     @Published private(set) var isExportPanelOpen: Bool = false
+    @Published private(set) var isLoaded: Bool = false
     @Published var audioLength: TimeInterval = 0
     @Published var sysVol: Float = 1.0 {
         didSet {
@@ -389,6 +408,7 @@ class AudioPlayerManager: ObservableObject {
     private var exportEnding = "m4a"
     private var outputObserver: NSObjectProtocol?
     private var measureTask: Task<Void, Never>?
+    private var loadGeneration: Int = 0
     /// "Level Voices" as the setting was when the package was opened: its two files are then played, and exported,
     /// at the gains the setting gives them, with the volumes set here on top
     private var levelsVoices = false
@@ -451,38 +471,59 @@ class AudioPlayerManager: ObservableObject {
         engine.stop()
         measureTask?.cancel()
         measureTask = nil
-        self.info = info
-        packageURL = package
-        let system = try AVAudioFile(forReading: info.systemAudio(in: package))
-        let microphone = try AVAudioFile(forReading: info.microphone(in: package))
-        engine.disconnectNodeOutput(playerNode1)
-        engine.disconnectNodeOutput(playerNode2)
-        engine.connect(playerNode1, to: mixerNode, format: system.processingFormat)
-        engine.connect(playerNode2, to: mixerNode, format: microphone.processingFormat)
-        audioFile1 = system
-        audioFile2 = microphone
-        let sysRate = system.processingFormat.sampleRate
-        let micRate = microphone.processingFormat.sampleRate
-        let sysLen = sysRate > 0 ? Double(system.length) / sysRate : 0
-        let micLen = micRate > 0 ? Double(microphone.length) / micRate : 0
-        audioLength = max(sysLen, micLen)
-        timingNode = sysLen >= micLen ? playerNode1 : playerNode2
+        loadGeneration += 1
+        self.info = nil
+        packageURL = nil
+        audioFile1 = nil
+        audioFile2 = nil
+        audioLength = 0
+        isLoaded = false
         levels = (1, 1)
         measuredLevels = nil
+
+        let system = try AVAudioFile(forReading: info.systemAudio(in: package))
+        let microphone = try AVAudioFile(forReading: info.microphone(in: package))
+        let sysFormat = system.processingFormat
+        let micFormat = microphone.processingFormat
+        guard sysFormat.sampleRate > 0, sysFormat.channelCount > 0 else {
+            throw RecordingError("The system audio track has an invalid format.")
+        }
+        guard micFormat.sampleRate > 0, micFormat.channelCount > 0 else {
+            throw RecordingError("The microphone track has an invalid format.")
+        }
+
+        engine.disconnectNodeOutput(playerNode1)
+        engine.disconnectNodeOutput(playerNode2)
+        engine.connect(playerNode1, to: mixerNode, format: sysFormat)
+        engine.connect(playerNode2, to: mixerNode, format: micFormat)
+        self.info = info
+        packageURL = package
+        audioFile1 = system
+        audioFile2 = microphone
+        let sysLen = Double(system.length) / sysFormat.sampleRate
+        let micLen = Double(microphone.length) / micFormat.sampleRate
+        audioLength = max(sysLen, micLen)
+        timingNode = sysLen >= micLen ? playerNode1 : playerNode2
+        isLoaded = true
         sysVol = info.sysVol
         micVol = info.micVol
         levelsVoices = AppSettings.levelVoices
-        if levelsVoices { measureLevels(of: package, info: info) }
+        if levelsVoices { measureLevels(of: package, info: info, generation: loadGeneration) }
+    }
+
+    /// Updates the package path when Finder moves or renames an open `.qma` package so Export reads from the new path.
+    func updatePackageURL(_ url: URL) {
+        packageURL = url
     }
 
     /// Measures how loud each of the two files is (`RecordingMixer.packageLeveling`, off the main thread) and plays
     /// them at the gains that follow, as the export mixes them. A package that cannot be measured plays as recorded.
-    private func measureLevels(of package: URL, info: QmaInfo) {
+    private func measureLevels(of package: URL, info: QmaInfo, generation: Int) {
         measureTask?.cancel()
         measureTask = Task { @MainActor [weak self] in
             do {
                 let applied = try await RecordingMixer.packageLeveling(system: info.systemAudio(in: package), microphone: info.microphone(in: package))
-                guard !Task.isCancelled, let self, self.packageURL == package, self.audioFile1 != nil else { return }
+                guard !Task.isCancelled, let self, self.loadGeneration == generation, self.audioFile1 != nil else { return }
                 self.measuredLevels = (applied.system.factor, applied.microphone?.factor ?? 1)
                 if !self.isPlaying { self.useMeasuredLevels() }
             } catch {
@@ -611,6 +652,7 @@ class AudioPlayerManager: ObservableObject {
     func reset() {
         measureTask?.cancel()
         measureTask = nil
+        loadGeneration += 1
         exportPanel?.cancel(nil)
         exportPanel = nil
         isExportPanelOpen = false
@@ -620,6 +662,10 @@ class AudioPlayerManager: ObservableObject {
         playerNode2.reset()
         audioFile1 = nil
         audioFile2 = nil
+        info = nil
+        packageURL = nil
+        audioLength = 0
+        isLoaded = false
         measuredLevels = nil
     }
 
