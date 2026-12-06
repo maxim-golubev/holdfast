@@ -93,12 +93,20 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     /// Device UIDs whose raw microphone has failed in this recording; cleared for a device when it disconnects so a
     /// reconnect can try raw capture again.
     var rawMicFailedUIDs = Set<String>()
+    /// Device UIDs that have already used their one startup settle retry for `RawMic`, preventing Core Audio
+    /// device-list notifications from our own public aggregate from looping retries indefinitely.
+    var rawMicRetriedUIDs = Set<String>()
     /// Whether unavailability of `micSelection` has already been announced during this recording
     var unavailableAnnounced = false
     /// What the microphone output delivers, for `MicDevices` to judge the raw microphone by
     let microphoneHeard = MicrophoneHeard()
 
     private var stream: SCStream?
+    /// Set by `releaseStream()` / `stop(_:)` so a late-completing `startCapture()` after a timeout immediately stops
+    /// its stream instead of leaving a zombie capture running in `replayd`.
+    private let streamReleased = Atomic<Bool>(false)
+    /// Set when `SCStream` already ended on its own (`didStopWithError`), so `stop(_:)` skips a redundant `stopCapture`.
+    private let streamEndedBySystem = Atomic<Bool>(false)
     /// The system audio when a process tap records it, nil when the stream does (or nothing does)
     private var systemAudio: SystemAudioSource?
     /// The call tap beside it, nil without the tap
@@ -301,13 +309,17 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     func start() async throws {
         guard let stream = stream else { throw RecordingError("The screen capture is not available any more.") }
         try await stream.startCapture()
+        if streamReleased.load(ordering: .acquiring) {
+            try? await stream.stopCapture()
+        }
     }
 
     /// `done` is called, on any thread, when the taps and the stream have stopped delivering buffers. The taps and
     /// stream stop concurrently so a stalled Core Audio tap cannot block `SCStream.stopCapture`, and every tracked
     /// raw microphone is removed once the stream stops (or immediately if the stream is already gone).
     func stop(_ done: @escaping (Error?) -> Void) {
-        let stream = self.stream
+        streamReleased.store(true, ordering: .releasing)
+        let stream = streamEndedBySystem.load(ordering: .acquiring) ? nil : self.stream
         self.stream = nil
         let systemAudio = self.systemAudio
         self.systemAudio = nil
@@ -365,6 +377,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     /// Gives up a stream that was never started or has stopped by itself, so the stream and this object, which is
     /// its delegate and its output, do not keep each other. The tap is torn down with it: the recording is over.
     func releaseStream() {
+        streamReleased.store(true, ordering: .releasing)
         stream = nil
         systemAudio?.stop()
         systemAudio = nil
@@ -417,6 +430,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        streamEndedBySystem.store(true, ordering: .releasing)
         RecLog.write("The capture stream stopped: \(error.localizedDescription)")
         onStop(self, error)
     }

@@ -1121,9 +1121,17 @@ enum RecordingMixer {
             return filled
         }
         let channels = Int(buffer.format.channelCount)
-        while filled < target {
+        while filled < target && file.framePosition < file.length {
+            let remaining = AVAudioFrameCount(min(AVAudioFramePosition(target - filled), file.length - file.framePosition))
+            guard remaining > 0 else { break }
             scratch.frameLength = 0
-            try file.read(into: scratch, frameCount: AVAudioFrameCount(target - filled))
+            do {
+                try file.read(into: scratch, frameCount: remaining)
+            } catch {
+                // Compressed decoders may hit actual EOF slightly before `file.length` and throw `nilError`
+                if scratch.frameLength == 0 { break }
+                throw error
+            }
             let got = Int(scratch.frameLength)
             guard got > 0 else { break }
             for channel in 0..<channels {
@@ -1141,10 +1149,17 @@ enum RecordingMixer {
         var mono = [Float](repeating: 0, count: max(0, count))
         var position = max(0, first)
         let end = min(file.length, first + Int64(count))
-        while position < end {
+        while position < end && file.framePosition < file.length {
             if file.framePosition != position { file.framePosition = position }
+            let remaining = AVAudioFrameCount(min(Int64(buffer.frameCapacity), min(end, file.length) - position))
+            guard remaining > 0 else { break }
             buffer.frameLength = 0
-            try file.read(into: buffer, frameCount: AVAudioFrameCount(min(Int64(buffer.frameCapacity), end - position)))
+            do {
+                try file.read(into: buffer, frameCount: remaining)
+            } catch {
+                if position > max(0, first) && buffer.frameLength == 0 { break }
+                throw error
+            }
             let frames = Int(buffer.frameLength)
             guard frames > 0, let data = buffer.floatChannelData else { break }
             for channel in 0..<Int(buffer.format.channelCount) {

@@ -86,9 +86,6 @@ enum MicDevices {
     private static var pending: DispatchWorkItem?
     /// How often a switch the stream refused is tried again before the next device change
     private static var retriesLeft = 0
-    /// How many times a `RawMic` switch refused by `replayd` (e.g. async HAL enumeration at startup) is retried
-    /// before falling back to capturing the device directly
-    private static var rawMicRetriesLeft = 0
     /// Serializes `SCStream.updateConfiguration` calls so overlapping switches never race or leak `RawMic`s
     private static var inFlight = false
     /// Set when a device change or retry arrives while an `applyConfiguration` call is already in flight
@@ -149,7 +146,6 @@ enum MicDevices {
             let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main) { _, _ in
                 // A device change comes as a burst of notifications, and the device list lags a little behind them
                 retriesLeft = 3
-                rawMicRetriesLeft = 1
                 schedule(after: 0.7, announce: true)
             }
             if status != noErr { RecLog.write("Microphone devices cannot be watched (selector \(selector), error \(status)): a device change will not reach a recording") }
@@ -162,7 +158,6 @@ enum MicDevices {
     static func recordingStarted() {
         guard pending == nil else { return }
         retriesLeft = 3
-        rawMicRetriesLeft = 1
         schedule(after: 0, announce: true)
     }
 
@@ -197,9 +192,12 @@ enum MicDevices {
             return
         }
         guard let capture = currentCapture(), capture.recordsMic else { return }
-        // Clear any previously failed device that has disconnected so reconnecting tries raw capture again
+        // Clear any previously failed or retried device that has physically disconnected so reconnecting tries raw capture again
         if !capture.rawMicFailedUIDs.isEmpty {
             capture.rawMicFailedUIDs = capture.rawMicFailedUIDs.filter { RawMic.device(uid: $0) != nil }
+        }
+        if !capture.rawMicRetriedUIDs.isEmpty {
+            capture.rawMicRetriedUIDs = capture.rawMicRetriedUIDs.filter { RawMic.device(uid: $0) != nil }
         }
         let conf = capture.configuration
         let devices = MicSelection.getMicrophone()
@@ -263,7 +261,7 @@ enum MicDevices {
                     if currentCapture() === capture {
                         if let previousRaw, capture.rawMic !== previousRaw { capture.removeRawMic(previousRaw) }
                         if let raw, capture.rawMic === raw {
-                            rawMicRetriesLeft = 1
+                            capture.rawMicRetriedUIDs.remove(wantedID)
                             watch(raw, of: capture)
                         }
                         let needsEnumFollowUp = (avDevice == nil && raw == nil) ? 1.0 : nil
@@ -284,9 +282,10 @@ enum MicDevices {
                 var retryDelay: Double = 2.0
                 if let raw {
                     capture.removeRawMic(raw)
-                    if rawMicRetriesLeft > 0 {
-                        // replayd discovers new public Core Audio devices asynchronously: retry once after a short settle
-                        rawMicRetriesLeft -= 1
+                    if !capture.rawMicRetriedUIDs.contains(wantedID) {
+                        // replayd discovers new public Core Audio devices asynchronously: retry once after a short settle.
+                        // Tracked per device on `capture` (never reset by Core Audio notifications from our own aggregate).
+                        capture.rawMicRetriedUIDs.insert(wantedID)
                         retryDelay = 1.0
                         RecLog.write("Microphone: retrying raw microphone for \"\(wantedName)\" after Core Audio settles")
                     } else {
@@ -343,7 +342,6 @@ enum MicDevices {
             RecLog.write(RawMicCheck.givenUpLine(failure, microphone: raw.source.name))
             capture.rawMicFailedUIDs.insert(raw.source.id)
             retriesLeft = 3
-            rawMicRetriesLeft = 0
             schedule(after: 0, announce: false)
         }
         check.resume()

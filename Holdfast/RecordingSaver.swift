@@ -462,8 +462,9 @@ enum RecordingSaver {
         guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else {
             throw RecordingError("Could not allocate an audio buffer for MP3 conversion.")
         }
-        // LAME worst-case output size: 1.25 * num_samples + 7200
-        let mp3Capacity = Int(Double(frameCount) * 1.25) + 7200
+        // LAME worst-case output size: 1.25 * out_samples + 7200 (accounting for upsampling to 48 kHz)
+        let outFrames = ceil(Double(frameCount) * max(1.0, 48000.0 / format.sampleRate))
+        let mp3Capacity = Int(outFrames * 1.25) + 7200
         var mp3Buffer = [UInt8](repeating: 0, count: mp3Capacity)
 
         let fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
@@ -488,12 +489,22 @@ enum RecordingSaver {
             }
         }
 
-        while true {
+        while sourceFile.framePosition < sourceFile.length {
             if watchdog.didStall {
                 throw RecordingError(String(format: "Converting to MP3 made no progress for %d seconds and was given up.", Int(RecordingMixer.stallLimit)))
             }
+            let remaining = sourceFile.length - sourceFile.framePosition
+            let toRead = AVAudioFrameCount(min(AVAudioFramePosition(frameCount), remaining))
+            guard toRead > 0 else { break }
             pcmBuffer.frameLength = 0
-            try sourceFile.read(into: pcmBuffer, frameCount: frameCount)
+            do {
+                try sourceFile.read(into: pcmBuffer, frameCount: toRead)
+            } catch {
+                // Compressed decoders (AAC/Opus/FLAC) can hit actual EOF slightly before `sourceFile.length`,
+                // throwing `nilError` from `AVAudioFile.read`; treat EOF cleanly once audio has been decoded.
+                if sourceFile.framePosition > 0 && pcmBuffer.frameLength == 0 { break }
+                throw error
+            }
             let readFrames = pcmBuffer.frameLength
             if readFrames == 0 { break }
 
