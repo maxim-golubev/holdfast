@@ -22,6 +22,8 @@ struct PreviewView: View {
     @State private var isSharing: Bool = false
     /// The Move to Trash question is open
     @State private var isConfirming: Bool = false
+    /// A menu (such as the context menu) is currently open
+    @State private var isMenuTracking: Bool = false
     @State private var closeWaits = 0
     @State private var nsWindow: NSWindow?
     @State private var opacity: Double = 0.0
@@ -47,13 +49,20 @@ struct PreviewView: View {
         .accessibilityAction(named: "Close Preview, Keeping the Recording") { closeWindow() }
         .opacity(opacity)
         .onHover(perform: { isHovered = $0 })
-        .background(WindowAccessor(onWindowOpen: { w in nsWindow = w }))
+        .background(WindowAccessor(onWindowOpen: { w in nsWindow = w }, onWindowClose: { nsWindow = nil }))
         .onAppear {
             withAnimation(.easeIn(duration: 0.3)) { opacity = 1.0 }
             closeLaterUnlessUsed()
         }
         .onChange(of: isHovered) { _, newValue in
             if !newValue { closeLaterUnlessUsed() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            isMenuTracking = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            isMenuTracking = false
+            if !isHovered { closeLaterUnlessUsed() }
         }
         .contextMenu {
             Button("Show in Finder") { showInFinder() }
@@ -153,7 +162,7 @@ struct PreviewView: View {
         closeWaits += 1
         let wait = closeWaits
         DispatchQueue.main.asyncAfter(deadline: .now() + PreviewView.staysFor) {
-            if wait == closeWaits && !isHovered && !isSharing && !isConfirming { closeWindow() }
+            if wait == closeWaits && !isHovered && !isSharing && !isConfirming && !isMenuTracking { closeWindow() }
         }
     }
 
@@ -164,14 +173,14 @@ struct PreviewView: View {
         let url = fileURL
         if url.pathExtension.lowercased() == RecordingFileStore.packageEnding {
             // The player's window must come to the front: without a Dock icon Holdfast is usually not active
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
                 if let error = error {
                     UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "%@ could not be opened: %@", url.lastPathComponent, error.localizedDescription))
                 }
             }
-        } else {
-            NSWorkspace.shared.open(url)
+        } else if !NSWorkspace.shared.open(url) {
+            UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "%@ could not be opened in its default application.", url.lastPathComponent))
         }
         closeWindow()
     }
@@ -243,9 +252,10 @@ struct PreviewView: View {
     }
 }
 
-/// The preview's window. Its view holds on to it, so the view goes when it closes: the window and its picture are
-/// freed then.
-final class PreviewWindow: NSWindow {
+/// The preview's window. Subclasses `NSPanel` so it supports `.nonactivatingPanel` without stealing focus,
+/// and clears `contentView` on close so the window and its picture are freed.
+final class PreviewWindow: NSPanel {
+    override var canBecomeKey: Bool { false }
     override func close() {
         super.close()
         contentView = nil

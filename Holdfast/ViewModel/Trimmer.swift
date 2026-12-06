@@ -12,17 +12,28 @@ class TrimmerModel: NSObject, ObservableObject {
     var asset: AVAsset?
     var fileUrl: URL?
     var playerItem: AVPlayerItem?
-    var nsWindow: NSWindow?
+    weak var nsWindow: NSWindow?
     private var observesStatus = false
+    /// Set if the item fails to load before `WindowAccessor` attaches the window
+    private var closeWhenOpened = false
     
     override init() {
         self.playerView = AVPlayerView()
         super.init()
         self.playerView.player = AVPlayer()
     }
+
+    func attachWindow(_ window: NSWindow?) {
+        nsWindow = window
+        if closeWhenOpened {
+            closeWhenOpened = false
+            window?.close()
+        }
+    }
     
     func loadVideo(fromUrl: URL) {
         fileUrl = fromUrl
+        closeWhenOpened = false
         asset = AVURLAsset(url: fromUrl)
         guard let asset = asset else { return }
         // Loading again must not leave the observers of the item before
@@ -51,35 +62,43 @@ class TrimmerModel: NSObject, ObservableObject {
             super.observeValue(forKeyPath: keyPath, of: object, change: change, context: context)
             return
         }
-        
+        DispatchQueue.main.async { [weak self] in
+            self?.playerStatusChanged(for: playerItem)
+        }
+    }
+
+    private func playerStatusChanged(for playerItem: AVPlayerItem) {
+        guard playerItem === self.playerItem else { return }
         if playerItem.status == .failed {
             // Nothing to trim: the window would stay black without a word
             removeObservers()
             let name = fileUrl?.lastPathComponent ?? "The file"
             UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "%@ cannot be opened in the trimmer: %@", name, playerItem.error?.localizedDescription ?? "Unknown error"))
-            nsWindow?.close()
+            if let window = nsWindow {
+                window.close()
+            } else {
+                closeWhenOpened = true
+            }
             return
         }
         if playerItem.status == .readyToPlay {
-            let checkCanBeginTrimming: () -> Void = {
-                if self.playerView.canBeginTrimming {
-                    self.playerView.beginTrimming { result in
-                        // Read before the window goes, which takes the player down; the clip is exported after it
-                        // and reported either way
-                        let timeRange = CMTimeRangeFromTimeToTime(start: playerItem.reversePlaybackEndTime, end: playerItem.forwardPlaybackEndTime)
-                        let fileUrl = self.fileUrl, asset = self.asset
-                        self.nsWindow?.close()
-                        guard result == .okButton, let fileUrl, let asset else { return }
-                        TrimmerModel.exportClip(of: asset, from: fileUrl, timeRange: timeRange)
-                    }
+            removeObservers()
+            if playerView.canBeginTrimming {
+                playerView.beginTrimming { [weak self] result in
+                    guard let self else { return }
+                    // Read before the window goes, which takes the player down; the clip is exported after it
+                    // and reported either way
+                    let duration = playerItem.duration
+                    let start = playerItem.reversePlaybackEndTime.isNumeric ? playerItem.reversePlaybackEndTime : .zero
+                    let end = playerItem.forwardPlaybackEndTime.isNumeric ? playerItem.forwardPlaybackEndTime : (duration.isNumeric ? duration : start)
+                    let clampedStart = start < .zero ? .zero : start
+                    let clampedEnd = end < clampedStart ? clampedStart : end
+                    let timeRange = CMTimeRangeFromTimeToTime(start: clampedStart, end: clampedEnd)
+                    let fileUrl = self.fileUrl, asset = self.asset
+                    self.nsWindow?.close()
+                    guard result == .okButton, let fileUrl, let asset else { return }
+                    TrimmerModel.exportClip(of: asset, from: fileUrl, timeRange: timeRange)
                 }
-            }
-            
-            checkCanBeginTrimming()
-
-            if observesStatus, playerItem === self.playerItem {
-                playerItem.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status))
-                observesStatus = false
             }
         }
     }
@@ -98,6 +117,10 @@ class TrimmerModel: NSObject, ObservableObject {
             UserNotice.showAlertLater(title: "Clip Not Saved", message: String(format: "Only MOV and MP4 files can be trimmed: %@", fileUrl.lastPathComponent))
             return
         }
+        guard RecordingFileStore.hasRoomForCopy(of: fileUrl) else {
+            UserNotice.showAlertLater(title: "Clip Not Saved", message: String(format: "Not enough free disk space to write the trimmed clip of %@. The recording itself is unchanged.", fileUrl.lastPathComponent))
+            return
+        }
         let fileType: AVFileType = fileEnding == VideoFormat.mov.rawValue ? .mov : .mp4
         guard let exportSession = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
             UserNotice.showAlertLater(title: "Clip Not Saved", message: String(format: "%@ cannot be trimmed without re-encoding it.", fileUrl.lastPathComponent))
@@ -105,16 +128,27 @@ class TrimmerModel: NSObject, ObservableObject {
         }
         exportSession.timeRange = timeRange
         let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.calendar = Calendar(identifier: .gregorian)
         dateFormatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let output = URL(fileURLWithPath: fileUrl.deletingPathExtension().path + " (trimmed \(dateFormatter.string(from: Date.now))).\(fileEnding)")
+        let base = fileUrl.deletingPathExtension().path
+        let output = RecordingFileStore.freeURL(base: base, label: "trimmed \(dateFormatter.string(from: Date.now))", ending: fileEnding)
+        let staging = RecordingFileStore.stagingURL(for: output)
+        do {
+            try RecordingFileStore.checkFree(staging: staging)
+        } catch {
+            UserNotice.showAlertLater(title: "Clip Not Saved", message: String(format: "The trimmed clip of %@ could not be written: %@ The recording itself is unchanged.", fileUrl.lastPathComponent, error.localizedDescription))
+            return
+        }
         // Quitting waits for it: a clip cut off halfway would not open
         withRecorder { $0.exportStarted() }
         Task { @MainActor in
             do {
-                try await exportSession.export(to: output, as: fileType)
+                try await exportSession.export(to: staging, as: fileType)
+                try RecordingFileStore.publish(staging, as: output, replacing: false)
                 UserNotice.showNotification(.finished, title: "Clip Saved", body: String(format: "File saved to: %@", output.path), id: "holdfast.completed.\(UUID().uuidString)")
             } catch {
-                try? FileManager.default.removeItem(at: output)
+                try? FileManager.default.removeItem(at: staging)
                 UserNotice.showAlertLater(title: "Clip Not Saved", message: String(format: "The trimmed clip of %@ could not be written: %@ The recording itself is unchanged.", fileUrl.lastPathComponent, error.localizedDescription))
             }
             RecorderController.shared.exportEnded()
@@ -124,7 +158,11 @@ class TrimmerModel: NSObject, ObservableObject {
     func cleanup() {
         removeObservers()
         playerView.player?.pause()
+        playerView.player?.replaceCurrentItem(with: nil)
         playerView.player = nil
+        playerItem = nil
+        asset = nil
+        nsWindow = nil
     }
 }
 
@@ -170,9 +208,13 @@ struct VideoTrimmerView: View {
         .padding(.top, -22)
         .background(WindowAccessor(onWindowOpen: { window in
             window?.styleMask.insert(.resizable)
-            playerViewModel.nsWindow = window
+            playerViewModel.attachWindow(window)
         }, onWindowClose: {
+            let window = playerViewModel.nsWindow
             playerViewModel.cleanup()
+            DispatchQueue.main.async { [weak window] in
+                window?.contentView = nil
+            }
         }))
     }
 }

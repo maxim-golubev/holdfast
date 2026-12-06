@@ -22,9 +22,14 @@ enum ScreenSharingPrivacy {
     static func start() {
         guard observers.isEmpty else { return }
         let center = NotificationCenter.default
-        // A window that comes on screen changes its occlusion state before it can be seen for long; the app's
-        // update after each event catches the rest
-        for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification, NSApplication.didUpdateNotification] {
+        // Occlusion, key, expose, and menu tracking catch newly visible windows and menus without polling on every UI event
+        let names: [Notification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didExposeNotification,
+            NSMenu.didBeginTrackingNotification
+        ]
+        for name in names {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { apply() }
             })

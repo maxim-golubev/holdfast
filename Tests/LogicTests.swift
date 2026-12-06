@@ -406,6 +406,36 @@ func logicTests() async {
         expectEqual(backlog.total, 0, "none by its arrival")
     }
 
+    await test("raw microphone: one that delivers sound is kept, quiet or not, for as long as it delivers") {
+        let s: UInt64 = 1_000_000_000
+        let switched = 100 * s
+        // Sound in every buffer, for an hour
+        for minute in UInt64(0)...60 {
+            let at = switched + minute * 60 * s
+            expect(RawMicCheck.failure(switched: switched, lastBuffer: at, lastSound: at, now: at) == nil, "kept at \(at / s) s")
+        }
+        // The Bluetooth link coming up: nothing at all for 3 s, then zeros up to 5 s after the switch
+        expect(RawMicCheck.failure(switched: switched, lastBuffer: 0, lastSound: 0, now: switched + 3 * s) == nil, "3 s without a buffer is not yet a stall")
+        expect(RawMicCheck.failure(switched: switched, lastBuffer: switched + 3 * s, lastSound: 0, now: switched + 5 * s) == nil, "5 s of zeros is not yet a failure")
+        // Sound before the switch, from the microphone itself, counts for nothing after it
+        expect(RawMicCheck.failure(switched: switched, lastBuffer: switched + 4 * s, lastSound: switched - s, now: switched + 4 * s) == nil, "zeros since the switch: 4 s")
+    }
+
+    await test("raw microphone: no buffer for 3 s, or nothing but zeros for 5 s, gives it up") {
+        let s: UInt64 = 1_000_000_000, ms: UInt64 = 1_000_000
+        let switched = 100 * s
+        expectEqual(RawMicCheck.failure(switched: switched, lastBuffer: 0, lastSound: 0, now: switched + 3 * s + ms), .stalled, "nothing ever came")
+        expectEqual(RawMicCheck.failure(switched: switched, lastBuffer: switched + 600 * s, lastSound: switched + 600 * s, now: switched + 603 * s + ms), .stalled, "it stopped after ten minutes")
+        expectEqual(RawMicCheck.failure(switched: switched, lastBuffer: switched + 5 * s + ms, lastSound: switched - s, now: switched + 5 * s + ms), .onlyZeros, "only zeros since the switch")
+        expectEqual(RawMicCheck.failure(switched: switched, lastBuffer: switched + 900 * s, lastSound: switched + 895 * s - ms, now: switched + 900 * s), .onlyZeros, "only zeros after a quarter of an hour of sound")
+        expectEqual(RawMicCheck.failure(switched: switched, lastBuffer: 0, lastSound: 0, now: switched + 60 * s), .stalled, "a stall is a stall even with zeros")
+        expectEqual(RawMicCheck.failure(switched: switched, lastBuffer: switched, lastSound: switched, now: switched - s), nil, "a clock read before the switch is no failure")
+        expectEqual(RawMicCheck.givenUpLine(.stalled, microphone: "AirPods"),
+                    "Microphone: \"AirPods\" without macOS's noise suppression delivered nothing for 3 s; the microphone itself, with the suppression, is recorded for the rest of this recording", "logged")
+        expectEqual(RawMicCheck.givenUpLine(.onlyZeros, microphone: "AirPods"),
+                    "Microphone: \"AirPods\" without macOS's noise suppression delivered nothing but zeros for 5 s; the microphone itself, with the suppression, is recorded for the rest of this recording", "logged")
+    }
+
     await test("failure injection: nothing is set, nothing happens") {
         let none = TapFailureInjection(environment: ["PATH": "/usr/bin", "HOME": "/Users/someone"])
         expect(!none.isActive && none.whenActive == nil, "inactive without its variables")
@@ -457,5 +487,56 @@ func logicTests() async {
         expect(both.ignored.isEmpty, "nothing ignored")
         let over = TapFailureInjection(environment: [TapFailureInjection.deadKey: "10-20", TapFailureInjection.zerosKey: "5-30"])
         expectEqual([4, 5, 9, 10, 19, 20, 29, 30].map { over.action(at: $0) }, [.pass, .zeros, .zeros, .drop, .drop, .zeros, .zeros, .pass], "nothing is handed on where both hold")
+    }
+
+    await test("SilentTap: merges out-of-order other() intervals and resets zerosEnd on new zero runs") {
+        var watch = SilentTap()
+        // First zero stretch from 10 to 12 (not long enough to rebuild)
+        expectEqual(watch.tap(from: 10, to: 12, peak: 0), .none, "two seconds of zeros")
+        // Interrupted resets zerosSince; a subsequent earlier or shorter run must not inherit old zerosEnd
+        watch.tapInterrupted()
+        expectEqual(watch.tap(from: 5, to: 6, peak: 0), .none, "fresh run starts at 5..6, not 5..12")
+        // Interleaved backup [5.5, 5.7] followed by earlier-starting call [5.4, 5.6]: merged to [5.4, 5.7]
+        expectEqual(watch.other(from: 5.5, to: 5.7, peak: 0.2), .none, "backup signal")
+        expectEqual(watch.other(from: 5.4, to: 5.6, peak: 0.2), .none, "overlapping call signal starting earlier merges")
+        // Continue zeros to 8.1 (> 3 s from 5, with signal well inside 5.5..7.6)
+        expectEqual(watch.tap(from: 6, to: 8.1, peak: 0), .rebuild(attempt: 1), "merged signal triggers rebuild")
+    }
+
+    await test("SystemAudioAlignment: agree accepts 5-10 ms bimodal TapDrift and lag guards non-finite samples") {
+        // 8 windows at 52 ms (2496 frames) and 8 windows at 60 ms (2880 frames): 8 ms spread from TapDrift
+        let drifting = Array(repeating: 2496, count: 8) + Array(repeating: 2880, count: 8)
+        let measured = SystemAudioAlignment.agree(drifting, windows: 16, rate: 48000)
+        expectEqual(measured.agreeing, 16, "all 16 windows fall within the 10 ms cluster")
+        expect(measured.offset != nil, "drifting windows still yield an offset")
+        // Non-finite samples never produce a bogus lag
+        let badRef: [Float] = [1, .infinity, 0, 1]
+        let okSearch: [Float] = [0, 1, 0, 0, 1, 0]
+        expect(SystemAudioAlignment.lag(of: badRef, in: okSearch, margin: 1, most: 1, width: 1) == nil, "infinite reference gives nil")
+        let badSearch: [Float] = [0, .nan, 1, 0, 1, 0]
+        expect(SystemAudioAlignment.lag(of: [1, 0, 1, 0], in: badSearch, margin: 1, most: 1, width: 1) == nil, "NaN search gives nil")
+        // Short recording (< 0.25 s tail) with a dead tap keeps the backup stretch
+        let shortBackup = SystemAudioChoice.plan(tap: [Float](repeating: 0, count: 20), backup: [Float](repeating: 0.1, count: 20), spans: TapSpans([]), duration: 0.2)
+        expectEqual(shortBackup, [.init(start: 0, end: 0.2, source: .backup)], "dead tap on short recording uses backup")
+    }
+
+    await test("Timeline, DiskSpace, and LateRun edge cases: non-numeric times, overflow-safe room check, recent-window slope") {
+        expectEqual(Timeline.latestEnd(.indefinite, after: time(5)), time(5), "indefinite end ignored")
+        expectEqual(Timeline.latestEnd(.positiveInfinity, after: time(5)), time(5), "infinite end ignored")
+        expectEqual(Timeline.latestEnd(time(10), after: time(5), limit: .indefinite), time(10), "indefinite limit ignored")
+        expect(!DiskSpace.hasRoom(forCopyOf: Int64.max, free: 10_000_000_000), "Int64.max size does not overflow")
+        expect(!DiskSpace.hasRoom(forCopyOf: 100, free: 100, reserve: 500), "free < reserve does not underflow")
+        // Brief initial backlog (2x real time for 1 s) followed by steady lagging clock (1x real time for 2 s)
+        var run = LateRun(span: 5, window: 1.5)
+        for i in 0..<25 {
+            // 1 s of arrivals delivering 2 s of audio -> age drops from 5 s to 4 s
+            run.note(arrival: Double(i) * 0.04, age: 5.0 - Double(i) * 0.04)
+        }
+        expect(!run.isSteady, "not steady while draining backlog")
+        for i in 0..<50 {
+            // Next 2 s at real-time pace -> age stays flat at 4.0 s
+            run.note(arrival: 1.0 + Double(i) * 0.04, age: 4.0)
+        }
+        expect(run.isSteady, "recent window sees steady lagging clock without waiting for old backlog to wash out")
     }
 }

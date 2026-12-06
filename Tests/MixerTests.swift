@@ -19,14 +19,23 @@ enum TestMovie {
 
     /// Feeds one writer input until `step` returns false
     private static func feed(_ input: AVAssetWriterInput, step: @escaping () -> Bool) async {
-        let queue = DispatchQueue(label: "tests.movie")
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        final class FeedBox: @unchecked Sendable {
+            let input: AVAssetWriterInput
+            let step: () -> Bool
             var done = false
-            input.requestMediaDataWhenReady(on: queue) {
-                while !done && input.isReadyForMoreMediaData {
-                    if !step() {
-                        done = true
-                        input.markAsFinished()
+            init(_ input: AVAssetWriterInput, _ step: @escaping () -> Bool) {
+                self.input = input
+                self.step = step
+            }
+        }
+        let queue = DispatchQueue(label: "tests.movie")
+        let box = FeedBox(input, step)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            box.input.requestMediaDataWhenReady(on: queue) {
+                while !box.done && box.input.isReadyForMoreMediaData {
+                    if !box.step() {
+                        box.done = true
+                        box.input.markAsFinished()
                         continuation.resume()
                     }
                 }
@@ -359,5 +368,79 @@ func mixerTests() async {
         try await TestMovie.write(to: single, seconds: 1, audio: [microphone])
         let one = await RecordingMixer.inspect(single)
         expect(one.seconds != nil && !one.mixable, "a recording with one audio track opens but is not mixed")
+    }
+
+    await test("TrackPCM: huge sparse PTS gap does not OOM and NaN/invalid PTS does not trap") {
+        let format = try require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: true), "format")
+        func makeBuffer(value: Float, frames: Int, pts: CMTime) throws -> CMSampleBuffer {
+            let pcm = try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)), "pcm")
+            pcm.frameLength = AVAudioFrameCount(frames)
+            let data = try require(pcm.floatChannelData, "data")
+            for i in 0..<(frames * 2) { data[0][i] = value }
+            var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+            var created: CMSampleBuffer?
+            guard CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil,
+                                       formatDescription: format.formatDescription, sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                                       sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &created) == noErr,
+                  let sampleBuffer = created,
+                  CMSampleBufferSetDataBufferFromAudioBufferList(sampleBuffer, blockBufferAllocator: kCFAllocatorDefault, blockBufferMemoryAllocator: kCFAllocatorDefault,
+                                                                 flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, bufferList: pcm.audioBufferList) == noErr else {
+                throw TestError("could not build sample buffer")
+            }
+            return sampleBuffer
+        }
+        // Buffer 0 at t=0, buffer 1 with invalid (NaN) PTS, buffer 2 at t=3600 s (172,800,000 frames later!)
+        let gapFrame: Int64 = 3600 * 48000
+        let buffers = [
+            try makeBuffer(value: 0.25, frames: 256, pts: CMTime(value: 0, timescale: 48000)),
+            try makeBuffer(value: 0.99, frames: 256, pts: .invalid),
+            try makeBuffer(value: 0.99, frames: 256, pts: .indefinite),
+            try makeBuffer(value: 0.5, frames: 256, pts: CMTime(value: gapFrame, timescale: 48000)),
+        ]
+        var cursor = 0
+        let pcm = TrackPCM {
+            guard cursor < buffers.count else { return nil }
+            defer { cursor += 1 }
+            return buffers[cursor]
+        }
+        var mix = [Float](repeating: 0, count: 512 * 2)
+        pcm.add(into: &mix, from: 0, count: 512, gains: nil)
+        expectClose(Double(mix[0]), 0.25, within: 1e-6, "first buffer mixed at frame 0")
+        expectClose(Double(mix[255 * 2]), 0.25, within: 1e-6, "end of first buffer")
+        expectEqual(mix[256 * 2], 0, "virtual silence in the 1-hour gap")
+        // Jump into the middle of the 1-hour gap: pure virtual silence
+        mix = [Float](repeating: 0, count: 512 * 2)
+        pcm.add(into: &mix, from: 1000 * 48000, count: 512, gains: nil)
+        expect(mix.allSatisfy { $0 == 0 }, "silence inside gap")
+        // Reach the buffer at 3600 s: mixed at the exact frame
+        mix = [Float](repeating: 0, count: 512 * 2)
+        pcm.add(into: &mix, from: gapFrame - 128, count: 512, gains: nil)
+        expectEqual(mix[127 * 2], 0, "silence right before the post-gap buffer")
+        expectClose(Double(mix[128 * 2]), 0.5, within: 1e-6, "post-gap buffer arrives at its exact frame")
+        expectClose(Double(mix[(128 + 255) * 2]), 0.5, within: 1e-6, "end of post-gap buffer")
+        expectEqual(mix[(128 + 256) * 2], 0, "silence after post-gap buffer")
+    }
+
+    await test("BlockLevels: clips negative priming PTS instead of dropping buffer and bounds corrupt PTS") {
+        var levels = BlockLevels(rate: 48000, maxSeconds: 10)
+        let samples = [Float](repeating: 0.5, count: 1024 * 2)
+        samples.withUnsafeBufferPointer {
+            levels.add($0, frames: 1024, channels: 2, at: -10)
+            // Corrupt PTS 100 hours in the future must be ignored without OOM
+            levels.add($0, frames: 1024, channels: 2, at: 100 * 3600 * 48000)
+        }
+        let result = levels.finish()
+        expect(result.count > 0 && result.count < 10_000, "bounded block count: \(result.count)")
+        expectClose(Double(result[0]), 0.5, within: 0.01, "positive tail of negatively-stamped buffer was kept")
+    }
+
+    await test("Package mix: short ~2.5 s recording with leading and trailing silence passes checkTiming") {
+        let folder = try Suite.folder("package short timing")
+        // 2.5 s total: 0.3 s silence, speech in 0.3..<2.2 s, 0.3 s silence
+        let sys = try TestMovie.writeAudio(to: folder.appendingPathComponent("sys.m4a"), seconds: 2.5) { $0 >= 0.3 && $0 < 2.2 ? 0.25 : 0 }
+        let mic = try TestMovie.writeAudio(to: folder.appendingPathComponent("mic.m4a"), seconds: 2.5) { $0 >= 0.8 && $0 < 1.8 ? 0.2 : 0 }
+        let mixed = folder.appendingPathComponent("mix.m4a")
+        try await RecordingMixer.mixPackage(system: sys, microphone: mic, volumes: (1, 1), levelVoices: true, to: mixed, settings: TestMovie.aac)
+        expect(FileManager.default.fileExists(atPath: mixed.path), "short 2.5 s mix succeeded without false out-of-step rejection")
     }
 }

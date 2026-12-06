@@ -20,7 +20,7 @@ func withRecorder<T>(_ body: @MainActor (RecorderController) -> T) -> T {
 }
 
 extension RecorderController {
-    static let shared = RecorderController(queue: DispatchQueue(label: "Holdfast.samples"), environment: .app)
+    static let shared = RecorderController(makeQueue: { DispatchQueue(label: "Holdfast.samples.\(UUID().uuidString)") }, environment: .app)
 
     /// The one way a recording starts: the selectors, the hotkeys, the script commands and the countdown all end
     /// here. It does nothing while a recording is starting or running (`begin`); recordings that were stopped and
@@ -29,7 +29,18 @@ extension RecorderController {
     /// after which this recording stops by itself (0: never); it is not set anywhere else. `area` is what an area
     /// recording captures, relative to `display`.
     func start(type streamType: StreamType, display: SCDisplay?, windows: [SCWindow]?, applications: [SCRunningApplication]?, fastStart: Bool = false, recordMic micOverride: Bool? = nil, autoStop: Int = 0, area: NSRect? = nil) {
+        let needsMicPermission = (micOverride ?? AppSettings.recordMic) && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        let needsSystemAudioPermission = RecordingContext.wantsSystemAudio(audioOnly: streamType == .systemaudio, fastStart: fastStart) && SystemAudioPermission.status() == .notDetermined
+        if needsMicPermission || needsSystemAudioPermission {
+            guard beginPermissionRequest() else { return }
+        }
         let startNow = { [self] in
+            if quitRequested {
+                environment.startAbandoned()
+                endPermissionRequest()
+                return
+            }
+            endPermissionRequest()
             startAsked(type: streamType, display: display, windows: windows, applications: applications, fastStart: fastStart, recordMic: micOverride, autoStop: autoStop, area: area)
         }
         // The system audio permission the same way, before anything starts: its answer decides whether the system
@@ -45,7 +56,7 @@ extension RecorderController {
         // A microphone that was switched on without the switch (a script command, the setting written by one) has
         // not been asked for yet. Asked now, before anything starts: a refusal is then the "Microphone Not
         // Available" choice, not a recording whose microphone track stays silent.
-        guard (micOverride ?? AppSettings.recordMic) && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
+        guard needsMicPermission else {
             return askSystemAudio()
         }
         AVCaptureDevice.requestAccess(for: .audio) { _ in
@@ -100,7 +111,8 @@ extension RecorderController {
         }
         let filter: SCContentFilter
         do {
-            filter = try CaptureSource.filter(for: &target, content: content)
+            filter = try CaptureSource.filter(for: &target, content: content,
+                                              includedOwnWindowNumbers: [mousePointer.windowNumber, screenMagnifier.windowNumber])
         } catch {
             return failToRecord(error.localizedDescription)
         }
@@ -113,14 +125,17 @@ extension RecorderController {
         }
         guard let problem = problem else { return goOn() }
         // A recording that was asked to have the microphone never starts without it unnoticed: a microphone that
-        // turns up later cannot be added to it. Cancel is the default button. The alert is a run loop block and the
-        // start goes on from its answer: a hotkey or script start gets here inside a main-queue block, and a modal
-        // alert there would hold up the main queue, on which a recording stopped a moment ago is being closed and
-        // saved. The session stays in `starting` meanwhile, as it did while the alert ran in place.
+        // turns up later cannot be added to it. Cancel is the default button. `UserNotice.askAlert` runs on the main
+        // run loop without blocking the main queue or the cooperative thread pool; the session stays in `starting`
+        // meanwhile, and a Stop or Quit requested during the alert abandons the start immediately.
         let message = problem + " " + "A recording started now has no microphone track, and one cannot be added while it runs. Cancel, connect the microphone and start again, or record without it."
-        UserNotice.onMainRunLoop {
-            let answer = createAlert(level: .critical, title: "Microphone Not Available", message: message, button1: "Cancel", button2: "Record Without Microphone").runInFront()
-            if answer == .alertSecondButtonReturn { goOn() } else { session.abandonStart() }
+        Task { @MainActor [self] in
+            let answer = await UserNotice.askAlert(level: .critical, title: "Microphone Not Available", message: message, button1: "Cancel", button2: "Record Without Microphone")
+            guard answer == .alertSecondButtonReturn, !session.hasPendingStop, !quitRequested else {
+                session.abandonStart()
+                return
+            }
+            goOn()
         }
     }
 
@@ -199,6 +214,44 @@ extension RecorderController {
         // Every buffer, the stream's and the tap's, goes to this session
         let deliver: (CaptureSample) -> Void = { session.received($0) }
 
+        let conf = CaptureSource.configuration(for: recording, target: target, filter: filter, microphoneDeviceID: microphone?.captureDeviceID)
+        if !audioOnly, conf.width >= 1, conf.height >= 1 {
+            conf.width = max(2, conf.width & ~1)
+            conf.height = max(2, conf.height & ~1)
+        }
+
+        // Check hardware H.264 support before starting taps or creating video files, using an async alert that never
+        // blocks Swift Concurrency's cooperative thread pool.
+        if !audioOnly && !AppSettings.usesHEVC && !Encoder.encodesInHardware(kCMVideoCodecType_H264, width: Int32(conf.width), height: Int32(conf.height)) {
+            let button = await UserNotice.askAlert(
+                level: .critical,
+                title: "Encoder Warning",
+                message: "This Mac cannot encode H.264 at this resolution in hardware. Recording with the software encoder uses much more of the processor.\n\nUse H.265 instead?",
+                button1: "Use H.265",
+                button2: "Continue with H.264"
+            )
+            if button == .alertFirstButtonReturn { AppSettings.encoder = .h265 }
+        }
+
+        let cancelledEarly = await MainActor.run { session.hasPendingStop || RecorderController.shared.quitRequested }
+        if cancelledEarly {
+            await session.abandonStart()
+            return
+        }
+
+        // Prepare the video writer on `session.queue` before starting taps so `MovieWriter` is never mutated
+        // concurrently with sample delivery.
+        if !audioOnly {
+            do {
+                try session.queue.sync {
+                    try writer.prepareVideo(width: conf.width, height: conf.height)
+                }
+            } catch {
+                await failStart(session, error: error)
+                return
+            }
+        }
+
         // System audio from a process tap when it is allowed, which hears FaceTime and phone calls, with the stream's
         // system audio recorded as its backup on a track of its own; from the stream alone otherwise. The tap is
         // global whatever is recorded: a window or application recording has every app's sound, since call audio
@@ -224,18 +277,6 @@ extension RecorderController {
         }
         // A tap that cannot run at all is also shown where the track warnings are, for the whole recording
         if let warning = SystemAudioSelection.warning(for: route) { await session.showNotice(warning) }
-        let conf = CaptureSource.configuration(for: recording, target: target, filter: filter, microphoneDeviceID: microphone?.captureDeviceID)
-
-        if !audioOnly && !AppSettings.usesHEVC && !Encoder.encodesInHardware(kCMVideoCodecType_H264, width: Int32(conf.width), height: Int32(conf.height)) {
-            let button = showAlertSyncOnMainThread(
-                level: .critical,
-                title: "Encoder Warning",
-                message: "This Mac cannot encode H.264 at this resolution in hardware. Recording with the software encoder uses much more of the processor.\n\nUse H.265 instead?",
-                button1: "Use H.265",
-                button2: "Continue with H.264"
-            )
-            if button == .alertFirstButtonReturn { AppSettings.encoder = .h265 }
-        }
 
         // The stream hands its buffers to this session and reports its end to it, so neither can reach another recording
         let capture = CaptureSource(filter: filter, configuration: conf, recording: recording, microphone: microphone,
@@ -246,11 +287,17 @@ extension RecorderController {
             session?.captureEnded(capture, reason: userStopped ? nil : String(format: "The screen capture stopped: %@", error.localizedDescription))
         })
         await session.attach(capture)
+        let cancelledBeforeStream = await MainActor.run { session.hasPendingStop || RecorderController.shared.quitRequested }
+        if cancelledBeforeStream {
+            await session.abandonStart()
+            return
+        }
         do {
             try capture.addOutputs()
-            if !audioOnly { try writer.prepareVideo(width: conf.width, height: conf.height) }
             session.startCapturing()
-            try await capture.start()
+            try await withTimeout(seconds: 15, message: "Starting the screen capture timed out after 15 seconds.") {
+                try await capture.start()
+            }
         } catch {
             await failStart(session, error: error)
             return
@@ -322,8 +369,11 @@ extension RecorderEnvironment {
         app.notify = { title, body in
             UserNotice.showNotification(.problem, title: title, body: body, id: "holdfast.watchdog.\(UUID().uuidString)")
         }
-        app.savePicture = { frame, directory in savePicture(of: frame, in: directory ?? AppSettings.saveDirectory) }
+        app.savePicture = { frame, recording in
+            savePicture(of: frame, in: recording?.saveDirectory ?? AppSettings.saveDirectory, hdr: recording?.recordHDR ?? AppSettings.recordHDR)
+        }
         app.report = { title, message in UserNotice.reportFailure(title: title, message: message) }
+        app.hasPendingAlerts = { UserNotice.hasPendingAlerts }
         app.whenAlertsDismissed = { handler in UserNotice.whenAlertsDismissed(handler) }
         return app
     }
@@ -335,17 +385,17 @@ extension RecorderEnvironment {
     /// Saves one frame as a picture in the folder of the recording (the "saveFrame" hotkey), under a name no file
     /// has yet. One that cannot be saved is reported: the user pressed the key to keep that slide. Any thread: the
     /// encoding (several hundred milliseconds for a large display) runs on `pictureQueue`.
-    private static func savePicture(of sampleBuffer: CMSampleBuffer, in directory: String) {
+    private static func savePicture(of sampleBuffer: CMSampleBuffer, in directory: String, hdr: Bool) {
         guard let imageBuffer = sampleBuffer.imageBuffer else { return }
-        pictureQueue.async { writePicture(of: imageBuffer, in: directory) }
+        pictureQueue.async { writePicture(of: imageBuffer, in: directory, hdr: hdr) }
     }
 
-    private static func writePicture(of imageBuffer: CVImageBuffer, in directory: String) {
+    private static func writePicture(of imageBuffer: CVImageBuffer, in directory: String, hdr: Bool) {
         let url = RecordingFileStore.freeURL(base: RecordingFileStore(directory: directory).newFrameBase(), label: nil, ending: "png")
         var image = CIImage(cvPixelBuffer: imageBuffer)
         let format: CIFormat
         let colorSpace: CGColorSpace?
-        if AppSettings.recordHDR {
+        if hdr {
             // Image exposure needs to be increased by one stop to match the original
             image = image.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 1.0])
             format = .RGB10

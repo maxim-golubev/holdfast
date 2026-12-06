@@ -260,7 +260,7 @@ func writerTests() async {
         let tracks = try await TestRecording.tracks(of: run.recording.rawURL)
         let video = try require(tracks.video.first, "video")
         expect(video.end > 3.4, "video reaches the repeated frame: \(video.end)")
-        expectClose(try require(tracks.audio.first, "system audio").end, 3, within: 0.25, "system audio track")
+        expect(try require(tracks.audio.first, "system audio").end > 3.2, "system audio track is padded to the end of the recording")
         expect(try require(tracks.audio.last, "microphone").end > 3.2, "the microphone track is padded to the end of the recording")
     }
 
@@ -485,5 +485,170 @@ func writerTests() async {
         expectEqual(format(MovieWriter.audioSettings(format: "opus", quality: 128, videoFormat: "mp4")), kAudioFormatMPEG4AAC, "opus does not go into an .mp4")
         expectEqual(format(MovieWriter.audioSettings(format: "opus", quality: 128, videoFormat: nil)), kAudioFormatOpus, "opus in an audio file, whatever the video format")
         expectEqual(format(MovieWriter.audioSettings(format: "wma", quality: 128, videoFormat: "mp4")), kAudioFormatMPEG4AAC, "an unknown format")
+    }
+
+    await test("Writer: asPCMBuffer retains backing memory and rejects non-float32 formats") {
+        func makePCM() throws -> AVAudioPCMBuffer {
+            let sample = try audioBuffer(rate: 48000, channels: 2, frames: 480, at: time(0), amplitude: 0.4)
+            return try require(sample.asPCMBuffer, "float32 non-interleaved converts")
+        }
+        let pcm = try makePCM()
+        let channels = try require(pcm.floatChannelData, "float channel data")
+        var peakValue: Float = 0
+        for i in 0..<Int(pcm.frameLength) { peakValue = max(peakValue, abs(channels[0][i])) }
+        expectClose(Double(peakValue), 0.4, within: 0.05, "retained blockBuffer keeps audio intact after CMSampleBuffer is released")
+
+        // Build an int16 sample buffer and ensure asPCMBuffer returns nil
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
+            mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0
+        )
+        var desc: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &desc)
+        let formatDesc = try require(desc, "int16 format desc")
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: time(0), decodeTimeStamp: .invalid)
+        CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: formatDesc, sampleCount: 4, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample)
+        let int16Sample = try require(sample, "int16 sample")
+        var values: [Int16] = [0, 0, 0, 0]
+        values.withUnsafeMutableBytes { raw in
+            var abl = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress))
+            CMSampleBufferSetDataBufferFromAudioBufferList(int16Sample, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, bufferList: &abl)
+        }
+        expect(int16Sample.asPCMBuffer == nil, "asPCMBuffer rejects int16 PCM")
+    }
+
+    await test("Writer: peak(of:) accurately detects zeros and signal on int16, int24, and int32 PCM") {
+        func makeIntPCM(bits: UInt32, channels: UInt32, interleaved: Bool, buffers: [Data], frames: Int) throws -> CMSampleBuffer {
+            let bytesPerSample = bits / 8
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | (interleaved ? 0 : kAudioFormatFlagIsNonInterleaved),
+                mBytesPerPacket: interleaved ? bytesPerSample * channels : bytesPerSample,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: interleaved ? bytesPerSample * channels : bytesPerSample,
+                mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0
+            )
+            var desc: CMAudioFormatDescription?
+            let st1 = CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &desc)
+            guard st1 == noErr, let formatDesc = desc else { throw TestError("format desc \(st1)") }
+            var out: CMSampleBuffer?
+            var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: time(0), decodeTimeStamp: .invalid)
+            let st2 = CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: formatDesc, sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &out)
+            guard st2 == noErr, let created = out else { throw TestError("sample create \(st2)") }
+            let list = AudioBufferList.allocate(maximumBuffers: buffers.count)
+            defer { free(list.unsafeMutablePointer) }
+            var allocations = [UnsafeMutableRawPointer]()
+            defer { allocations.forEach { $0.deallocate() } }
+            for (index, data) in buffers.enumerated() {
+                let ptr = UnsafeMutableRawPointer.allocate(byteCount: max(1, data.count), alignment: 4)
+                allocations.append(ptr)
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress, !data.isEmpty { ptr.copyMemory(from: base, byteCount: data.count) }
+                }
+                list[index] = AudioBuffer(mNumberChannels: interleaved ? channels : 1, mDataByteSize: UInt32(data.count), mData: ptr)
+            }
+            let st3 = CMSampleBufferSetDataBufferFromAudioBufferList(created, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, bufferList: list.unsafePointer)
+            guard st3 == noErr else { throw TestError("set data \(st3)") }
+            return created
+        }
+
+        // Int16 interleaved zeros and non-zero
+        let i16Zero = try makeIntPCM(bits: 16, channels: 2, interleaved: true, buffers: [Data(count: 16)], frames: 4)
+        expectEqual(MovieWriter.peak(of: i16Zero), 0, "int16 all-zero buffer reports peak 0")
+        var i16Vals: [Int16] = [0, 16384, -8192, 0]
+        let i16Sig = try makeIntPCM(bits: 16, channels: 2, interleaved: true, buffers: [Data(bytes: &i16Vals, count: i16Vals.count * 2)], frames: 2)
+        expectClose(Double(MovieWriter.peak(of: i16Sig)), 0.5, within: 0.001, "int16 peak 16384/32768 = 0.5")
+
+        // Int32 non-interleaved zeros and non-zero
+        let i32Zero = try makeIntPCM(bits: 32, channels: 2, interleaved: false, buffers: [Data(count: 16), Data(count: 16)], frames: 4)
+        expectEqual(MovieWriter.peak(of: i32Zero), 0, "int32 all-zero buffer reports peak 0")
+        var ch0: [Int32] = [0, 0]
+        var ch1: [Int32] = [0, -1_073_741_824]
+        let i32Sig = try makeIntPCM(bits: 32, channels: 2, interleaved: false, buffers: [Data(bytes: &ch0, count: 8), Data(bytes: &ch1, count: 8)], frames: 2)
+        expectClose(Double(MovieWriter.peak(of: i32Sig)), 0.5, within: 0.001, "int32 peak = 0.5")
+
+        // Int24 packed 3-byte mono zeros and non-zero
+        let i24Zero = try makeIntPCM(bits: 24, channels: 1, interleaved: true, buffers: [Data(count: 12)], frames: 4)
+        expectEqual(MovieWriter.peak(of: i24Zero), 0, "int24 packed all-zero buffer reports peak 0")
+        // +4_194_304 = 0x400000 in 24-bit little-endian = [0x00, 0x00, 0x40] -> 0.5
+        let i24Data = Data([0x00, 0x00, 0x00, 0x00, 0x00, 0x40])
+        let i24Sig = try makeIntPCM(bits: 24, channels: 1, interleaved: true, buffers: [i24Data], frames: 2)
+        expectClose(Double(MovieWriter.peak(of: i24Sig)), 0.5, within: 0.001, "int24 packed peak = 0.5")
+    }
+
+    await test("Writer: audio-only initial phase offset pads leading silence without triggering bogus TapDrift") {
+        RecLog.lines = []
+        let run = try TestRecording(folder: "writer-audio-phase", audioOnly: true, microphone: false, settings: ["recordWinSound": true, "audioFormat": "alac"], tap: true)
+        let writer = run.writer
+        try writer.prepareAudio()
+        writer.startCapturing()
+        // System audio starts at t = 0; call audio starts 40 ms later (within gapTolerance = 100 ms)
+        for index in 0..<20 {
+            let t = Double(index) * 0.1
+            let sys = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(t), amplitude: 0.2)
+            writer.write(CaptureSample(kind: .audio, buffer: sys, pts: run.at(t), arrival: run.at(t + 0.1)))
+            let callT = t + 0.04
+            let call = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(callT), amplitude: 0.2)
+            writer.write(CaptureSample(kind: .callAudio, buffer: call, pts: run.at(callT), arrival: run.at(callT + 0.1)))
+        }
+        _ = try await run.close()
+        expect(run.failures.isEmpty, "no failure: \(run.failures)")
+        expect(RecLog.lines.allSatisfy { !$0.contains("parts in a million") && !$0.contains("sample is added") && !$0.contains("sample is taken out") }, "no bogus TapDrift logged: \(RecLog.lines)")
+        let callFile = try require(run.recording.callAudioURL, "call audio file")
+        let callSeconds = try await TestMovie.seconds(of: callFile)
+        // 40 ms leading silence + 2.0 s audio = 2.04 s
+        expectClose(callSeconds, 2.04, within: 0.02, "call audio padded by exact 40 ms leading silence")
+    }
+
+    await test("Writer: finish() pads system/backup/video without extending tapSpans, and incomplete frames do not consume resume") {
+        let run = try TestRecording(folder: "writer-finish-pad", microphone: false, settings: ["remuxAudio": true, "recordWinSound": true], tap: true)
+        let writer = run.writer
+        try writer.prepareVideo(width: 321, height: 241) // Odd dimensions rounded to even
+        writer.startCapturing()
+        // 1 s of video + tap + backup, then video stalls (static screen) while backup runs to 3.0 s and tap stops at 1.0 s
+        for index in 0..<10 {
+            let t = Double(index) * 0.1
+            try run.frame(t)
+            let tap = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(t), amplitude: 0.2)
+            writer.write(CaptureSample(kind: .audio, buffer: tap, pts: run.at(t), arrival: run.at(t + 0.1)))
+            let bkp = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(t), amplitude: 0.2)
+            writer.write(CaptureSample(kind: .backupAudio, buffer: bkp, pts: run.at(t), arrival: run.at(t + 0.1)))
+            usleep(15_000)
+        }
+        // Pause & resume: an incomplete frame arriving right after resume must not consume isResume or advance lastPTS
+        expect(writer.togglePause(), "paused")
+        expect(!writer.togglePause(), "resumed")
+        expect(writer.isResume, "waiting for first real buffer after resume")
+        try run.frame(50, complete: false)
+        expect(writer.isResume, "incomplete frame did not consume isResume")
+        expectClose(CMTimeGetSeconds(try require(writer.lastPTS, "lastPTS")), TestRecording.base + 1.0, within: 0.05, "incomplete frame did not advance lastPTS")
+
+        // Resume at t = 1.0 with backup audio continuing to 3.0 s while video stays static at 1.0 s (diff = 2.0 s > 1.5 s)
+        for index in 10..<30 {
+            let t = Double(index) * 0.1
+            let bkp = try audioBuffer(rate: 48000, channels: 2, frames: 4800, at: run.at(t), amplitude: 0.2)
+            writer.write(CaptureSample(kind: .backupAudio, buffer: bkp, pts: run.at(t), arrival: run.at(t + 0.1)))
+            usleep(15_000)
+        }
+        _ = try await run.close()
+        expect(run.failures.isEmpty, "no failure: \(run.failures)")
+        let tracks = try await TestRecording.tracks(of: run.recording.rawURL)
+        let video = try require(tracks.video.first, "video")
+        expectClose(video.end, 3.0, within: 0.25, "static video repeated at finish to match audio")
+        expectClose(try require(tracks.audio.first, "tap").end, 3.0, within: 0.25, "tap track padded to stopEnd")
+        let spans = try require(TapSpans.read(try require(run.recording.tapSpansURL, "tap spans")), "spans")
+        expectEqual(spans.spans.count, 1, "one alive span")
+        expectClose(spans.spans.first?.end ?? 0, 1.0, within: 0.02, "finish padding did not falsely mark tap alive past 1.0 s")
+
+        // HEVC withAlpha in .mp4 container must still prepare & close without throwing
+        let mp4Alpha = try TestRecording(folder: "writer-mp4-alpha", microphone: false, settings: ["videoFormat": "mp4", "encoder": "h265", "withAlpha": true])
+        try mp4Alpha.writer.prepareVideo(width: 320, height: 240)
+        mp4Alpha.writer.startCapturing()
+        try mp4Alpha.frame(0)
+        _ = try await mp4Alpha.close()
+        expect(mp4Alpha.failures.isEmpty, "mp4 with withAlpha succeeds (falls back to non-alpha HEVC): \(mp4Alpha.failures)")
     }
 }

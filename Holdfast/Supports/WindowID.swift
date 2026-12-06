@@ -11,6 +11,7 @@ extension NSUserInterfaceItemIdentifier {
     /// The floating main panel (`ContentView`)
     static let mainPanel = NSUserInterfaceItemIdentifier("Holdfast.mainPanel")
     static let countdownPanel = NSUserInterfaceItemIdentifier("Holdfast.countdownPanel")
+    static let screenSelector = NSUserInterfaceItemIdentifier("Holdfast.screenSelector")
     static let appSelector = NSUserInterfaceItemIdentifier("Holdfast.appSelector")
     static let windowSelector = NSUserInterfaceItemIdentifier("Holdfast.windowSelector")
     /// The full-screen window an area is drawn in

@@ -32,8 +32,8 @@ enum Timeline {
     /// An end after `limit` (the present plus a second, when known) is left out: nothing recorded ends in the future,
     /// and one such end would otherwise stay the recording's length for good.
     static func latestEnd(_ end: CMTime?, after last: CMTime?, limit: CMTime? = nil) -> CMTime? {
-        guard let end = end, end.isValid else { return last }
-        if let limit = limit, limit.isValid, end > limit { return last }
+        guard let end = end, end.isNumeric else { return last }
+        if let limit = limit, limit.isNumeric, end > limit { return last }
         if let last = last, end <= last { return last }
         return end
     }
@@ -72,7 +72,7 @@ enum ArrivalCheck {
     /// What a buffer starting at `pts` that arrived at `arrival` is worth, when it may be stamped up to `behind`
     /// seconds before it. Trusted when the arrival is not known.
     static func verdict(pts: CMTime, arrival: CMTime, behind: Double) -> Verdict {
-        guard pts.isValid, arrival.isValid else { return .trusted }
+        guard pts.isNumeric, arrival.isNumeric else { return .trusted }
         let offset = CMTimeGetSeconds(CMTimeSubtract(pts, arrival))
         guard offset.isFinite else { return .trusted }
         if offset > ahead { return .ahead(offset) }
@@ -82,7 +82,7 @@ enum ArrivalCheck {
 
     /// The start given to a buffer of `duration` whose timestamp is not trusted: it ends when it arrived
     static func restamped(arrival: CMTime, duration: CMTime) -> CMTime {
-        guard duration.isValid, duration > .zero else { return arrival }
+        guard duration.isNumeric, duration > .zero else { return arrival }
         return CMTimeSubtract(arrival, duration)
     }
 }
@@ -114,10 +114,6 @@ struct LateRun {
     private(set) var lastAge: Double?
     /// Arrival and age of the late buffers of about the last `window` seconds of arrivals
     private var recent = [(arrival: Double, age: Double)]()
-    /// Sums for the least-squares slope of age against arrival over the whole run, relative to its first buffer
-    private var firstArrival: Double?
-    private var count: Double = 0
-    private var sumX: Double = 0, sumY: Double = 0, sumXX: Double = 0, sumXY: Double = 0
 
     init(span: Double, window: Double) {
         self.span = span
@@ -129,23 +125,25 @@ struct LateRun {
         lastAge = age
         recent.append((arrival, age))
         while recent.count > 2 && recent[1].arrival <= arrival - window { recent.removeFirst() }
-        let origin = firstArrival ?? arrival
-        firstArrival = origin
-        let x = arrival - origin
-        let y = age - (firstAge ?? age)
-        count += 1
-        sumX += x
-        sumY += y
-        sumXX += x * x
-        sumXY += x * y
     }
 
-    /// How fast the age changed over the whole run, in seconds per second of arrivals; nil before the arrivals
+    /// How fast the age changed over `recent`, in seconds per second of arrivals; nil before the arrivals
     /// span any time
     var ageSlope: Double? {
-        let spread = count * sumXX - sumX * sumX
-        guard count >= 2, spread > 1e-9 else { return nil }
-        return (count * sumXY - sumX * sumY) / spread
+        guard let origin = recent.first, recent.count >= 2 else { return nil }
+        let n = Double(recent.count)
+        var sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0
+        for entry in recent {
+            let x = entry.arrival - origin.arrival
+            let y = entry.age - origin.age
+            sumX += x
+            sumY += y
+            sumXX += x * x
+            sumXY += x * y
+        }
+        let spread = n * sumXX - sumX * sumX
+        guard spread > 1e-9 else { return nil }
+        return (n * sumXY - sumX * sumY) / spread
     }
 
     /// The buffers have arrived at real-time pace for `window` at least: their age within `steadyRange` over that
@@ -224,12 +222,12 @@ struct StreamStamps {
     /// (before the recording has begun, or while it resumes). A buffer whose arrival is not known keeps its time,
     /// and after `longestDrop` of them were left out the next goes at `end`.
     mutating func start(_ pts: CMTime, duration: CMTime, arrival: CMTime, end: CMTime?) -> (start: CMTime?, events: [Event]) {
-        guard pts.isValid else { return (pts, []) }
+        guard pts.isNumeric else { return (pts, []) }
         var events = [Event]()
         var start = CMTimeAdd(pts, offset)
         // Stamped before its arrival by more than a buffer waits, with or without the offset
         var behind = false
-        let lead = arrival.isValid ? CMTimeGetSeconds(CMTimeSubtract(pts, arrival)) : Double.nan
+        let lead = arrival.isNumeric ? CMTimeGetSeconds(CMTimeSubtract(pts, arrival)) : Double.nan
         if lead.isFinite {
             let shiftedLead = CMTimeGetSeconds(CMTimeSubtract(start, arrival))
             if StreamStamps.agrees(lead) {
@@ -256,7 +254,7 @@ struct StreamStamps {
         }
         let seconds = CMTimeGetSeconds(duration)
         let length = seconds.isFinite && seconds > 0 ? seconds : 0.02
-        let liesBefore = end.map { CMTimeAdd(start, duration.isValid && duration > .zero ? duration : .zero) <= $0 } ?? false
+        let liesBefore = end.map { CMTimeAdd(start, duration.isNumeric && duration > .zero ? duration : .zero) <= $0 } ?? false
         guard behind || liesBefore else {
             // At its own time: the late ones before it, if any, were a backlog. Less than a quarter of a second
             // left out is a hiccup, not worth a line.
@@ -498,19 +496,23 @@ struct SilentTap: Equatable {
         }
         if zerosSince == nil {
             zerosSince = start
+            zerosEnd = end
             signalAt = nil
             // The other tracks may already hold this time
             if let signal, signal.end >= start + SilentTap.inside { signalAt = max(signal.start, start + SilentTap.inside) }
+        } else {
+            zerosEnd = max(zerosEnd, end)
         }
-        zerosEnd = max(zerosEnd, end)
         return judge()
     }
 
     /// Audio of the backup or of the call tap went into its track from `start` to `end`
     mutating func other(from start: Double, to end: Double, peak: Float) -> Action {
         guard peak > SilentTap.level, end > start else { return .none }
-        if let known = signal, start >= known.start, start <= known.end + 0.1 {
-            signal = (known.start, max(known.end, end))
+        if let known = signal, start <= known.end + 0.1 && end >= known.start - 0.1 {
+            signal = (min(known.start, start), max(known.end, end))
+        } else if let known = signal, end < known.start - 0.1 {
+            signal = known
         } else {
             signal = (start, end)
         }
@@ -540,6 +542,50 @@ struct SilentTap: Equatable {
         zerosSince = nil
         self.signalAt = nil
         return .rebuild(attempt: rebuilds)
+    }
+}
+
+/// Whether the raw microphone a recording captures through (`RawMic`, a device of Holdfast's own around a Bluetooth
+/// microphone) is to be given up for the microphone itself, which is then recorded as it was before the raw
+/// microphone existed: with macOS's noise suppression, but recorded. Nothing has yet shown how such a device fares
+/// when a call app changes the microphone's format, and a microphone track that stays silent is the one failure a
+/// meeting recording cannot have.
+///
+/// It has failed when the microphone delivered no buffer for `stallSeconds`, or nothing but buffers of exact zeros
+/// for `zeroSeconds`. Without the suppression even a silent room is not exact zeros: on the owner's AirPods 0 % of
+/// a silent recording's samples were below -75 dBFS, against 89 % with it (2026-10-13), so zeros that last are a
+/// device that delivers nothing. Both count from the switch at the earliest, which gives the Bluetooth link the
+/// couple of seconds it takes to come up. Times are uptime nanoseconds. Pure.
+enum RawMicCheck {
+    /// How long the microphone may deliver no buffer at all
+    static let stallSeconds = 3.0
+    /// How long it may deliver nothing but exact zeros
+    static let zeroSeconds = 5.0
+
+    /// How the raw microphone failed
+    enum Failure: Equatable {
+        /// No buffer for `stallSeconds`
+        case stalled
+        /// Nothing but exact zeros for `zeroSeconds`
+        case onlyZeros
+    }
+
+    /// Nil while it delivers. `switched` is when the stream began capturing the raw microphone, `lastBuffer` when the
+    /// microphone last delivered a buffer and `lastSound` one with a sample other than zero (0 for never).
+    static func failure(switched: UInt64, lastBuffer: UInt64, lastSound: UInt64, now: UInt64) -> Failure? {
+        func seconds(since time: UInt64) -> Double { now > time ? Double(now - time) / 1e9 : 0 }
+        if seconds(since: max(switched, lastBuffer)) > stallSeconds { return .stalled }
+        if seconds(since: max(switched, lastSound)) > zeroSeconds { return .onlyZeros }
+        return nil
+    }
+
+    /// The log line of a raw microphone given up for `failure`
+    static func givenUpLine(_ failure: Failure, microphone: String) -> String {
+        let what = switch failure {
+        case .stalled: String(format: "delivered nothing for %g s", stallSeconds)
+        case .onlyZeros: String(format: "delivered nothing but zeros for %g s", zeroSeconds)
+        }
+        return "Microphone: \"\(microphone)\" without macOS's noise suppression \(what); the microphone itself, with the suppression, is recorded for the rest of this recording"
     }
 }
 
@@ -851,9 +897,10 @@ enum SystemAudioChoice {
             }
         }
         // A tap that begins a buffer after the recording, or ends one before it, was alive throughout: the tracks
-        // never begin and end on the same sample, and less than `tail` at an end is not worth a switch
-        if let first = merged.first, first.start <= 0, first.end < tail { merged.removeFirst() }
-        if let last = merged.last, last.end >= duration, duration - last.start < tail { merged.removeLast() }
+        // never begin and end on the same sample, and less than `tail` at an end is not worth a switch (unless the
+        // dead stretch covers the entire recording).
+        if let first = merged.first, first.start <= 0, first.end < duration, first.end < tail { merged.removeFirst() }
+        if let last = merged.last, last.end >= duration, last.start > 0, duration - last.start < tail { merged.removeLast() }
         // Onto the timeline of the mix: the tap's audio, and with it every edge, `offset` earlier. Moving the tap's
         // track leaves up to `offset` at one end of the recording without it; the tap stays the source there, so a
         // tap alive throughout has no stretch from the backup.
@@ -1051,18 +1098,19 @@ enum SystemAudioAlignment {
         vDSP_conv(searched, 1, reference, 1, &products, 1, vDSP_Length(lags), vDSP_Length(count))
         var referenceEnergy: Float = 0
         vDSP_svesq(reference, 1, &referenceEnergy, vDSP_Length(count))
-        guard referenceEnergy > 0 else { return nil }
+        guard referenceEnergy.isFinite, referenceEnergy > 0 else { return nil }
         // The energy of the part of `searched` under the reference, for each place
         var sums = [Double](repeating: 0, count: searched.count + 1)
         for index in searched.indices { sums[index + 1] = sums[index] + Double(searched[index]) * Double(searched[index]) }
         let loudest = (0..<lags).reduce(0.0) { max($0, sums[$1 + count] - sums[$1]) }
-        guard loudest > 0 else { return nil }
+        guard loudest.isFinite, loudest > 0 else { return nil }
         var likeness = [Float](repeating: 0, count: lags)
         for index in 0..<lags {
             let energy = sums[index + count] - sums[index]
             // A place with next to nothing in it matches nothing
             guard energy > loudest / 100 else { continue }
-            likeness[index] = products[index] / Float((Double(referenceEnergy) * energy).squareRoot())
+            let score = products[index] / Float((Double(referenceEnergy) * energy).squareRoot())
+            if score.isFinite { likeness[index] = score }
         }
         guard let best = likeness.indices.max(by: { likeness[$0] < likeness[$1] }), likeness[best] >= SystemAudioAlignment.likeness,
               abs(best - margin) <= most else { return nil }
@@ -1073,14 +1121,32 @@ enum SystemAudioAlignment {
         return best - margin
     }
 
-    /// What the windows' offsets, in frames at `rate`, say together; `windows` is how many were compared
+    /// What the windows' offsets, in frames at `rate`, say together; `windows` is how many were compared.
+    /// Finds the largest cluster within a `2 * agreement` (10 ms) span so legitimate `TapDrift` (up to 10 ms)
+    /// split across two clusters still agrees cleanly.
     static func agree(_ offsets: [Int], windows: Int, rate: Double) -> Measurement {
         guard !offsets.isEmpty else { return Measurement(offset: nil, agreeing: 0, windows: windows) }
-        func median(_ values: [Int]) -> Int { values.sorted()[values.count / 2] }
-        let middle = median(offsets)
-        let near = offsets.filter { Double(abs($0 - middle)) <= agreement * rate }
-        guard near.count >= fewest, near.count * 3 >= offsets.count * 2 else { return Measurement(offset: nil, agreeing: near.count, windows: windows) }
-        return Measurement(offset: Double(median(near)) / rate, agreeing: near.count, windows: windows)
+        let sorted = offsets.sorted()
+        let span = 2 * agreement * rate
+        var bestStart = 0
+        var bestCount = 0
+        var bestSpread = Int.max
+        var left = 0
+        for right in sorted.indices {
+            while Double(sorted[right] - sorted[left]) > span { left += 1 }
+            let count = right - left + 1
+            let spread = sorted[right] - sorted[left]
+            if count > bestCount || (count == bestCount && spread < bestSpread) {
+                bestStart = left
+                bestCount = count
+                bestSpread = spread
+            }
+        }
+        guard bestCount >= fewest, bestCount * 3 >= sorted.count * 2 else {
+            return Measurement(offset: nil, agreeing: bestCount, windows: windows)
+        }
+        let middle = sorted[bestStart + bestCount / 2]
+        return Measurement(offset: Double(middle) / rate, agreeing: bestCount, windows: windows)
     }
 
     /// Measures the offset of a recording. `tap` and `backup` are the tracks' levels, `read` gives `count` frames of

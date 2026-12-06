@@ -59,10 +59,12 @@ struct RecordingFileStore {
     /// are not final yet have taken (`RecorderController.basesInUse`): such a recording may have no file under its
     /// name at this moment, and the new one must still get another name.
     func newBase(date: Date = Date(), reserved: Set<String> = []) -> String {
-        let base = RecordingFileStore.basePath(directory: directory, prefix: prefix, date: date)
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+        let dir = directory.count > 1 && directory.hasSuffix("/") ? String(directory.dropLast()) : directory
+        let base = RecordingFileStore.basePath(directory: dir, prefix: prefix, date: date)
+        let standardReserved = Set(reserved.map(RecordingFolders.standard))
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
         func taken(_ candidate: String) -> Bool {
-            if reserved.contains(candidate) { return true }
+            if reserved.contains(candidate) || standardReserved.contains(RecordingFolders.standard(candidate)) { return true }
             let name = (candidate as NSString).lastPathComponent
             return names.contains { $0.hasPrefix(name + ".") || $0.hasPrefix(name + " (") }
         }
@@ -82,6 +84,8 @@ struct RecordingFileStore {
 
     static func basePath(directory: String, prefix: String, date: Date) -> String {
         let dateFormatter = DateFormatter()
+        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dateFormatter.calendar = Calendar(identifier: .gregorian)
         dateFormatter.dateFormat = "y-MM-dd HH.mm.ss"
         return directory + "/" + prefix + dateFormatter.string(from: date)
     }
@@ -122,18 +126,26 @@ struct RecordingFileStore {
     /// take its name.
     static func adoptMergedSystemAudio(merged: URL, tap: URL, keptTap: URL, backup: URL, call: URL? = nil, keepSources: Bool) throws {
         let manager = FileManager.default
-        guard !manager.fileExists(atPath: keptTap.path) else {
-            throw RecordingError(String(format: "A file named \"%@\" is in the way.", keptTap.lastPathComponent))
+        if keepSources {
+            guard !manager.fileExists(atPath: keptTap.path) else {
+                throw RecordingError(String(format: "A file named \"%@\" is in the way.", keptTap.lastPathComponent))
+            }
+            // Link (or copy across filesystems) before replacing `tap` so `tap` never vanishes if killed mid-swap
+            do {
+                try manager.linkItem(at: tap, to: keptTap)
+            } catch {
+                try manager.copyItem(at: tap, to: keptTap)
+            }
+            do {
+                _ = try manager.replaceItemAt(tap, withItemAt: merged)
+            } catch {
+                try? manager.removeItem(at: keptTap)
+                throw error
+            }
+            return
         }
-        try manager.moveItem(at: tap, to: keptTap)
-        do {
-            try manager.moveItem(at: merged, to: tap)
-        } catch {
-            try? manager.moveItem(at: keptTap, to: tap)
-            throw error
-        }
-        guard !keepSources else { return }
-        for url in [keptTap, backup] + (call.map { [$0] } ?? []) where manager.fileExists(atPath: url.path) {
+        _ = try manager.replaceItemAt(tap, withItemAt: merged)
+        for url in [backup] + (call.map { [$0] } ?? []) where manager.fileExists(atPath: url.path) {
             do {
                 try manager.removeItem(at: url)
             } catch {
@@ -217,6 +229,16 @@ struct RecordingFileStore {
         return leftoversIfReadable() ?? []
     }
 
+    /// Regular files inside a `.qma` package left behind by an interrupted system-audio merge (`sys.mixing.<ext>`)
+    static func packageStagingFiles(in package: URL) -> [URL] {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: package, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+        let prefix = "sys.\(mixMarker)."
+        return items.filter { url in
+            url.lastPathComponent.hasPrefix(prefix)
+                && (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        }
+    }
+
     /// `leftovers()`, or nil when the folder cannot be listed: it is gone, it is no folder, or reading it is not
     /// allowed. Then nothing is known about what it holds.
     func leftoversIfReadable() -> [Leftover]? {
@@ -229,13 +251,45 @@ struct RecordingFileStore {
             guard isPackage || RecordingFileStore.videoEndings.union(RecordingFileStore.audioEndings).contains(ending.lowercased()) else { return nil }
             let stem = url.deletingPathExtension()
             let marker = stem.pathExtension
-            guard marker == RecordingFileStore.rawMarker || marker == RecordingFileStore.mixMarker else { return nil }
-            let name = stem.deletingPathExtension().lastPathComponent
-            guard !prefix.isEmpty, name.hasPrefix(prefix), name.count > prefix.count else { return nil }
-            // A package is a folder, everything else a file
             let values = try? url.resourceValues(forKeys: keys)
-            guard (isPackage ? values?.isDirectory : values?.isRegularFile) == true else { return nil }
-            return Leftover(url: url, base: stem.deletingPathExtension().path, isMix: marker == RecordingFileStore.mixMarker, ending: ending)
+            if marker == RecordingFileStore.rawMarker || marker == RecordingFileStore.mixMarker {
+                let name = stem.deletingPathExtension().lastPathComponent
+                guard !prefix.isEmpty, name.hasPrefix(prefix), name.count > prefix.count else { return nil }
+                // A package is a folder, everything else a file
+                guard (isPackage ? values?.isDirectory : values?.isRegularFile) == true else { return nil }
+                return Leftover(url: url, base: stem.deletingPathExtension().path, isMix: marker == RecordingFileStore.mixMarker, ending: ending)
+            }
+            // A `.qma` package already under its final name that was killed mid-merge still holds `sys.mixing.*`
+            if isPackage, values?.isDirectory == true {
+                let name = stem.lastPathComponent
+                guard !prefix.isEmpty, name.hasPrefix(prefix), name.count > prefix.count,
+                      !RecordingFileStore.packageStagingFiles(in: url).isEmpty else { return nil }
+                return Leftover(url: url, base: stem.path, isMix: false, ending: ending)
+            }
+            return nil
+        }
+    }
+
+    /// Tap-spans files (`<prefix>….tap-alive.txt`, `<prefix>….call-alive.txt`) in `directory` that have no
+    /// unfinished recording or mix left beside them.
+    func orphanedSpans() -> [URL] {
+        let folder = URL(fileURLWithPath: directory, isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+        let activeBases = Set((leftoversIfReadable() ?? []).map { leftover -> String in
+            let base = RecordingFolders.standard(leftover.base)
+            for suffix in [RecordingFileStore.backupSuffix, RecordingFileStore.callSuffix] where base.hasSuffix(suffix) {
+                return String(base.dropLast(suffix.count))
+            }
+            return base
+        })
+        let endings = [".\(RecordingFileStore.tapSpansEnding)", ".\(RecordingFileStore.callSpansEnding)"]
+        return files.filter { url in
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return false }
+            let name = url.lastPathComponent
+            guard !prefix.isEmpty, name.hasPrefix(prefix) else { return false }
+            guard let matched = endings.first(where: { name.hasSuffix($0) }), name.count > prefix.count + matched.count else { return false }
+            let base = RecordingFolders.standard(String(url.path.dropLast(matched.count)))
+            return !activeBases.contains(base)
         }
     }
 
@@ -305,10 +359,19 @@ enum RecordingFolders {
 
     /// Whether `folder` is on a volume that is not there now (an external disk that is not connected, a network
     /// share that is not mounted): it is not gone for good, and what it holds cannot be known
-    static func volumeIsAway(_ folder: String, exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }) -> Bool {
-        let parts = (standard(folder) as NSString).pathComponents
+    static func volumeIsAway(_ folder: String, exists: (String) -> Bool = RecordingFolders.isMountedVolume) -> Bool {
+        let resolved = URL(fileURLWithPath: standard(folder)).resolvingSymlinksInPath().path
+        let parts = (resolved as NSString).pathComponents
         guard parts.count >= 3, parts[0] == "/", parts[1] == "Volumes" else { return false }
         return !exists("/Volumes/" + parts[2])
+    }
+
+    /// Whether `path` under `/Volumes` is a mounted volume rather than an empty directory stub on the startup disk
+    private static func isMountedVolume(_ path: String) -> Bool {
+        var volume = stat()
+        var parent = stat()
+        guard stat(path, &volume) == 0, stat("/Volumes", &parent) == 0 else { return false }
+        return volume.st_dev != parent.st_dev
     }
 }
 

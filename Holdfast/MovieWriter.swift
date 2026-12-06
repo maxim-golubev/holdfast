@@ -92,6 +92,8 @@ final class MovieWriter {
     static let gapTolerance: Double = 0.1
     /// The longest a buffer is believed to have waited between its arrival and the sample queue, in seconds
     static let longestHandOff: Double = 10
+    /// Shared context for first-frame thumbnails, avoiding repeated Metal/CIContext setup on the sample queue
+    private static let thumbnailContext = CIContext()
 
     let recording: RecordingContext
     /// Nil when the recording has no microphone track
@@ -186,6 +188,9 @@ final class MovieWriter {
         guard width >= 1, height >= 1 else {
             throw RecordingError(String(format: "The picture to record is %d x %d pixels: select a larger area.", width, height))
         }
+        // 4:2:0 H.264/HEVC encoders require even dimensions
+        let width = max(2, width & ~1)
+        let height = max(2, height & ~1)
         try checkNameIsFree()
         let writer = try AVAssetWriter(outputURL: recording.rawURL, fileType: recording.fileType)
         self.writer = writer
@@ -194,6 +199,7 @@ final class MovieWriter {
         // Closing the file normally turns it into an ordinary movie file.
         writer.movieFragmentInterval = MovieWriter.fragmentInterval
         let encoderIsH265 = AppSettings.usesHEVC
+        let recordHDR = recording.recordHDR
         let fps = AppSettings.captureFrameRate
         frameStep = CMTime(value: 1, timescale: CMTimeScale(max(100, 2 * fps)))
         let fpsMultiplier: Double = Double(fps)/8
@@ -206,14 +212,15 @@ final class MovieWriter {
             default: qualityMultiplier = 1.0
         }
         let h264Level = AVVideoProfileLevelH264HighAutoLevel
-        let h265Level = AppSettings.recordHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel
+        let h265Level = recordHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel
 
-        let targetBitrate = resolution * fpsMultiplier * encoderMultiplier * qualityMultiplier * (AppSettings.recordHDR ? 2 : 1)
+        let targetBitrate = resolution * fpsMultiplier * encoderMultiplier * qualityMultiplier * (recordHDR ? 2 : 1)
         let bitrate = max(200000, Int(targetBitrate))
         RecLog.write("Video: \(width) x \(height), \(fps) fps, \(encoderIsH265 ? "H.265" : "H.264"), \(bitrate / 1000) kbit/s")
 
+        let useAlpha = AppSettings.withAlpha && !recordHDR && recording.videoFormat == .mov
         var videoSettings: [String: Any] = [
-            AVVideoCodecKey: encoderIsH265 ? ((AppSettings.withAlpha && !AppSettings.recordHDR) ? AVVideoCodecType.hevcWithAlpha : AVVideoCodecType.hevc) : AVVideoCodecType.h264,
+            AVVideoCodecKey: encoderIsH265 ? (useAlpha ? AVVideoCodecType.hevcWithAlpha : AVVideoCodecType.hevc) : AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
@@ -223,7 +230,7 @@ final class MovieWriter {
             ] as [String : Any]
         ]
 
-        if !AppSettings.recordHDR {
+        if !recordHDR {
             videoSettings[AVVideoColorPropertiesKey] = [
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
@@ -390,6 +397,8 @@ final class MovieWriter {
         micConverter?.realign()
         system?.stamps.interrupted()
         backup?.stamps.interrupted()
+        system?.drift.restart()
+        call?.drift.restart()
         silentTap?.tapInterrupted()
         return isPaused
     }
@@ -475,7 +484,7 @@ final class MovieWriter {
     /// in the future made a 20-minute call's microphone 38 minutes long
     private func noteEnd(_ end: CMTime?) {
         let latest = Timeline.latestEnd(end, after: lastPTS, limit: timelineLimit())
-        if latest == lastPTS, let end = end, end.isValid, lastPTS.map({ end > $0 }) ?? true {
+        if latest == lastPTS, let end = end, end.isNumeric, lastPTS.map({ end > $0 }) ?? true {
             futureEnds += 1
             if futureEnds == 1 {
                 RecLog.write(String(format: "An end %.2f s after the present was left out of the recording's length", CMTimeGetSeconds(CMTimeSubtract(end, presentOnTimeline() ?? end))))
@@ -488,7 +497,7 @@ final class MovieWriter {
     /// timeline yet the pause is not taken out, so it is later than the true one, never earlier.
     private func presentOnTimeline() -> CMTime? {
         let present = presentClock()
-        guard present.isValid else { return nil }
+        guard present.isNumeric else { return nil }
         return CMTimeSubtract(present, timeOffset)
     }
 
@@ -590,7 +599,7 @@ final class MovieWriter {
     /// left out for its time.
     private func tapStart(_ pts: CMTime, duration: CMTime) -> CMTime {
         let present = presentClock()
-        guard present.isValid, duration.isValid, duration > .zero else { return pts }
+        guard present.isNumeric, duration.isNumeric, duration > .zero else { return pts }
         guard CMTimeGetSeconds(CMTimeSubtract(CMTimeAdd(pts, duration), present)) > ArrivalCheck.ahead else { return pts }
         return CMTimeSubtract(present, duration)
     }
@@ -603,7 +612,7 @@ final class MovieWriter {
     private func anchor(for sample: CaptureSample, endingAt rawEnd: CMTime) -> (raw: CMTime, uptime: UInt64) {
         let now = DispatchTime.now().uptimeNanoseconds
         let present = presentClock()
-        guard sample.arrival.isValid, present.isValid else { return (rawEnd, now) }
+        guard sample.arrival.isNumeric, present.isNumeric else { return (rawEnd, now) }
         let waited = CMTimeGetSeconds(CMTimeSubtract(present, sample.arrival))
         guard waited.isFinite, waited >= 0, waited <= MovieWriter.longestHandOff else { return (rawEnd, now) }
         let nanoseconds = UInt64(waited * 1_000_000_000)
@@ -616,7 +625,7 @@ final class MovieWriter {
     /// whose arrival is not known. A complete frame and a buffer of the tap are placed, never left out.
     private func endsByPresent(_ rawEnd: CMTime, kind: String) -> Bool {
         let present = presentClock()
-        guard present.isValid else { return true }
+        guard present.isNumeric else { return true }
         let beyond = CMTimeGetSeconds(CMTimeSubtract(rawEnd, present))
         guard beyond > ArrivalCheck.ahead else { return true }
         futureBuffers += 1
@@ -659,7 +668,7 @@ final class MovieWriter {
         guard isCapturing, !isPaused, sampleBuffer.isValid else { return }
         var rawPTS = sample.pts
         let duration = sampleBuffer.duration
-        guard rawPTS.isValid else { return }
+        guard rawPTS.isNumeric else { return }
         guard checkWriter() else { return }
         var isMicrophone = false
         var audioTrack: SystemTrack?
@@ -668,19 +677,23 @@ final class MovieWriter {
         let kind: String
         switch sample.kind {
         case .screen(let complete):
-            kind = "video"
-            if complete {
-                // A complete frame is never left out for its timestamp: stamped more than a second from its
-                // arrival, it is written at that time instead. One whose arrival is not known can only be told to
-                // be ahead, of the present, and is then written at the present.
-                var arrival = sample.arrival
-                if !arrival.isValid {
-                    let present = presentClock()
-                    if present.isValid, rawPTS > present { arrival = present }
-                }
-                rawPTS = frameRestamps.start(rawPTS, duration: .invalid, arrival: arrival)
-                checksPresent = false
+            if recording.audioOnly { return }
+            if !complete {
+                let rawEnd = duration.isNumeric && duration.value > 0 ? CMTimeAdd(rawPTS, duration) : rawPTS
+                _ = endsByPresent(rawEnd, kind: "video")
+                return
             }
+            kind = "video"
+            // A complete frame is never left out for its timestamp: stamped more than a second from its
+            // arrival, it is written at that time instead. One whose arrival is not known can only be told to
+            // be ahead, of the present, and is then written at the present.
+            var arrival = sample.arrival
+            if !arrival.isNumeric {
+                let present = presentClock()
+                if present.isNumeric, rawPTS > present { arrival = present }
+            }
+            rawPTS = frameRestamps.start(rawPTS, duration: .invalid, arrival: arrival)
+            checksPresent = false
         case .audio, .backupAudio, .callAudio:
             let found: SystemTrack?
             switch sample.kind {
@@ -694,7 +707,7 @@ final class MovieWriter {
                 // The buffer ends when it arrived. Its own time is that too, unless it was converted from another
                 // format: those buffers are on a timeline counted from their samples (`SystemAudioConverter`), which
                 // would hide from `TapDrift` how far the tap's device has drifted until it is a tenth of a second.
-                if sample.arrival.isValid, duration.isValid, duration > .zero { rawPTS = CMTimeSubtract(sample.arrival, duration) }
+                if sample.arrival.isNumeric, duration.isNumeric, duration > .zero { rawPTS = CMTimeSubtract(sample.arrival, duration) }
                 rawPTS = tapStart(rawPTS, duration: duration)
                 checksPresent = false
             } else {
@@ -706,7 +719,7 @@ final class MovieWriter {
             isMicrophone = true
             rawPTS = microphoneRestamps.start(rawPTS, duration: duration, arrival: sample.arrival)
         }
-        let rawEnd = duration.isValid && duration.value > 0 ? CMTimeAdd(rawPTS, duration) : rawPTS
+        let rawEnd = duration.isNumeric && duration.value > 0 ? CMTimeAdd(rawPTS, duration) : rawPTS
         if checksPresent { guard endsByPresent(rawEnd, kind: kind) else { return } }
         if !isMicrophone || clockAnchor == nil {
             clockAnchor = anchor(for: sample, endingAt: rawEnd)
@@ -716,8 +729,7 @@ final class MovieWriter {
         let endPTS = CMTimeSubtract(rawEnd, timeOffset)
         noteEnd(endPTS)
         switch sample.kind {
-        case .screen(let complete):
-            if recording.audioOnly || !complete { return }
+        case .screen:
             writeFrame(sampleBuffer, at: pts)
         case .audio, .backupAudio, .callAudio:
             guard let track = audioTrack else { return }
@@ -729,7 +741,7 @@ final class MovieWriter {
         case .microphone:
             guard sessionStart != nil, !isMicrophoneMuted, let micInput = micInput, let converter = micConverter else { return }
             // On the timeline like the buffer's time, so its age is unchanged by pauses
-            let arrival = sample.arrival.isValid ? CMTimeSubtract(sample.arrival, timeOffset) : CMTime.invalid
+            let arrival = sample.arrival.isNumeric ? CMTimeSubtract(sample.arrival, timeOffset) : CMTime.invalid
             let written = converter.convert(sampleBuffer, at: pts, arrival: arrival) { buffer in
                 append(buffer, to: micInput)
             }
@@ -753,7 +765,7 @@ final class MovieWriter {
         if append(frame, to: videoInput) {
             videoPTS = framePTS
             let duration = frame.duration
-            noteVideoEnd(duration.isValid && duration > .zero ? CMTimeAdd(framePTS, duration) : framePTS)
+            noteVideoEnd(duration.isNumeric && duration > .zero ? CMTimeAdd(framePTS, duration) : framePTS)
             noteEnd(framePTS)
             lastVideoFrame = frame
             lastVideoFrameIsCopy = false
@@ -768,20 +780,35 @@ final class MovieWriter {
         guard let samples = sampleBuffer.asPCMBuffer, let sessionStart else { return }
         // The file has no timestamps: audio that did not arrive is written as silence, or everything after it
         // would be early, and audio that arrives after silence was written in its place is left out, or
-        // everything after it would be late. Its first sample is the session's start, also for the file whose
-        // source began later.
-        guard let placed = placeSystemAudio(track, from: pts, to: endPTS, end: track.end ?? sessionStart) else { return }
+        // everything after it would be late. Its first sample is the session's start, also for a file whose
+        // source began later (padded to the sample without applying gapTolerance, and resetting TapDrift).
+        let placed: (start: CMTime, frames: Int)
+        if track.end == nil {
+            guard endPTS > sessionStart else { return }
+            if pts > sessionStart {
+                fill(track, upTo: pts)
+                guard isCapturing else { return }
+            }
+            track.drift.restart()
+            placed = (track.end ?? sessionStart, 0)
+        } else {
+            guard let next = placeSystemAudio(track, from: pts, to: endPTS, end: track.end) else { return }
+            placed = next
+        }
         var audio = samples
         var length = CMTimeSubtract(endPTS, pts)
-        // Held until the write: a PCM buffer only points into the sample buffer it was made of
-        var stretchedBuffer: CMSampleBuffer?
-        if placed.frames != 0, let stretched = stretch(sampleBuffer, by: placed.frames, in: track), let pcm = stretched.asPCMBuffer {
+        var appliedFrames = 0
+        if placed.frames != 0, let stretched = MovieWriter.stretched(sampleBuffer, by: placed.frames), let pcm = stretched.asPCMBuffer {
             audio = pcm
             length = stretched.duration
-            stretchedBuffer = stretched
+            appliedFrames = placed.frames
         }
         do {
-            try withExtendedLifetime(stretchedBuffer) { try track.file?.write(from: audio) }
+            try track.file?.write(from: audio)
+            if appliedFrames != 0 {
+                let rate = sampleBuffer.formatDescription?.audioStreamBasicDescription?.mSampleRate ?? 48000
+                track.drift.applied(appliedFrames, frame: 1 / max(1, rate))
+            }
             delivered(track, from: placed.start, to: CMTimeAdd(placed.start, length), peak: silentTap == nil ? 0 : MovieWriter.peak(of: sampleBuffer))
         } catch {
             fail(MovieWriter.writeFailure(error))
@@ -797,24 +824,21 @@ final class MovieWriter {
         let start = placed.start
         var audio = sampleBuffer
         var length = CMTimeSubtract(endPTS, pts)
-        if placed.frames != 0, let stretched = stretch(sampleBuffer, by: placed.frames, in: track) {
+        var appliedFrames = 0
+        if placed.frames != 0, let stretched = MovieWriter.stretched(sampleBuffer, by: placed.frames) {
             audio = stretched
             length = stretched.duration
+            appliedFrames = placed.frames
         }
         // From the buffer's own timestamp, which is not `pts` when it was given its arrival time
         guard let buffer = MovieWriter.retime(audio, by: CMTimeSubtract(audio.presentationTimeStamp, start)) else { return }
         if append(buffer, to: input) {
+            if appliedFrames != 0 {
+                let rate = sampleBuffer.formatDescription?.audioStreamBasicDescription?.mSampleRate ?? 48000
+                track.drift.applied(appliedFrames, frame: 1 / max(1, rate))
+            }
             delivered(track, from: start, to: CMTimeAdd(start, length), peak: silentTap == nil ? 0 : MovieWriter.peak(of: sampleBuffer))
         }
-    }
-
-    /// A buffer of the tap one frame longer or shorter, as its track's `TapDrift` asked for, and noted there; nil
-    /// when that cannot be made of it, and the buffer then goes in as it is
-    private func stretch(_ sampleBuffer: CMSampleBuffer, by frames: Int, in track: SystemTrack) -> CMSampleBuffer? {
-        guard let stretched = MovieWriter.stretched(sampleBuffer, by: frames) else { return nil }
-        let rate = sampleBuffer.formatDescription?.audioStreamBasicDescription?.mSampleRate ?? 48000
-        track.drift.applied(frames, frame: 1 / max(1, rate))
-        return stretched
     }
 
     /// Audio of a source went into `track` from `start` to `end`: its end moves on, the monitor hears of it, and
@@ -850,18 +874,81 @@ final class MovieWriter {
         events.tapSilent(action)
     }
 
-    /// The largest sample of a buffer of 32-bit float audio, the format all system audio reaches the writer in; 0
-    /// for exact zeros, and 1 for anything that cannot be read, which then never counts as silence
+    /// The largest sample magnitude (normalized to 0...1 for integer PCM) of a linear PCM buffer (float32,
+    /// signed int16, signed int24 packed or unpacked, or signed int32, interleaved or non-interleaved); 0 for exact
+    /// zeros, and 1 for anything that cannot be read, which then never counts as silence
     static func peak(of sample: CMSampleBuffer) -> Float {
-        guard let asbd = sample.formatDescription?.audioStreamBasicDescription, asbd.mFormatID == kAudioFormatLinearPCM,
-              asbd.mBitsPerChannel == 32, asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0 else { return 1 }
+        guard let asbd = sample.formatDescription?.audioStreamBasicDescription,
+              asbd.mFormatID == kAudioFormatLinearPCM,
+              asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else { return 1 }
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bits = asbd.mBitsPerChannel
+        let bytesPerSample: Int
+        if isNonInterleaved {
+            bytesPerSample = Int(asbd.mBytesPerFrame)
+        } else if asbd.mChannelsPerFrame > 0 {
+            bytesPerSample = Int(asbd.mBytesPerFrame / asbd.mChannelsPerFrame)
+        } else {
+            return 1
+        }
+        let supported = (isFloat && bits == 32)
+            || (isSignedInt && (bits == 16 || bits == 32 || (bits == 24 && (bytesPerSample == 3 || bytesPerSample == 4))))
+        guard supported else { return 1 }
         let found = try? sample.withAudioBufferList { list, _ -> Float in
             var loudest: Float = 0
             for part in list {
-                guard let data = part.mData else { continue }
-                var value: Float = 0
-                vDSP_maxmgv(data.assumingMemoryBound(to: Float.self), 1, &value, vDSP_Length(Int(part.mDataByteSize) / MemoryLayout<Float>.size))
-                loudest = max(loudest, value)
+                guard let data = part.mData, part.mDataByteSize > 0 else { continue }
+                let byteCount = Int(part.mDataByteSize)
+                if isFloat && bits == 32 {
+                    let count = byteCount / MemoryLayout<Float>.size
+                    guard count > 0 else { continue }
+                    var value: Float = 0
+                    vDSP_maxmgv(data.assumingMemoryBound(to: Float.self), 1, &value, vDSP_Length(count))
+                    if value > loudest { loudest = value }
+                } else if isSignedInt && bits == 16 {
+                    let bytes = UnsafeRawBufferPointer(start: data, count: byteCount)
+                    var maxAbs: Int32 = 0
+                    for offset in stride(from: 0, through: byteCount - 2, by: 2) {
+                        let sample = Int32(bytes.loadUnaligned(fromByteOffset: offset, as: Int16.self))
+                        let mag = sample < 0 ? -sample : sample
+                        if mag > maxAbs { maxAbs = mag }
+                    }
+                    loudest = max(loudest, Float(maxAbs) / 32768.0)
+                } else if isSignedInt && bits == 32 {
+                    let bytes = UnsafeRawBufferPointer(start: data, count: byteCount)
+                    var maxAbs: Int64 = 0
+                    for offset in stride(from: 0, through: byteCount - 4, by: 4) {
+                        let sample = Int64(bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self))
+                        let mag = sample < 0 ? -sample : sample
+                        if mag > maxAbs { maxAbs = mag }
+                    }
+                    loudest = max(loudest, Float(maxAbs) / 2_147_483_648.0)
+                } else if isSignedInt && bits == 24 && bytesPerSample == 3 {
+                    let bytes = UnsafeRawBufferPointer(start: data, count: byteCount)
+                    var maxAbs: Int32 = 0
+                    for offset in stride(from: 0, through: byteCount - 3, by: 3) {
+                        let b0 = Int32(bytes[offset])
+                        let b1 = Int32(bytes[offset + 1]) << 8
+                        let b2 = Int32(Int8(bitPattern: bytes[offset + 2])) << 16
+                        let sample = b0 | b1 | b2
+                        let mag = sample < 0 ? -sample : sample
+                        if mag > maxAbs { maxAbs = mag }
+                    }
+                    loudest = max(loudest, Float(maxAbs) / 8_388_608.0)
+                } else if isSignedInt && bits == 24 && bytesPerSample == 4 {
+                    let bytes = UnsafeRawBufferPointer(start: data, count: byteCount)
+                    let alignedHigh = (asbd.mFormatFlags & kAudioFormatFlagIsAlignedHigh) != 0
+                    var maxAbs: Int32 = 0
+                    for offset in stride(from: 0, through: byteCount - 4, by: 4) {
+                        let raw = bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self)
+                        let sample = alignedHigh ? (raw >> 8) : ((raw << 8) >> 8)
+                        let mag = sample < 0 ? -sample : sample
+                        if mag > maxAbs { maxAbs = mag }
+                    }
+                    loudest = max(loudest, Float(maxAbs) / 8_388_608.0)
+                }
             }
             return loudest
         }
@@ -1018,39 +1105,82 @@ final class MovieWriter {
 
     // MARK: - Finish
 
-    /// After the capture has stopped. Ends the recording on the queue the buffers are appended on: the microphone
-    /// track is brought to the length of the recording and the inputs are marked as finished here, so no append can
-    /// run alongside or after that. What it returns is what is left to do off the queue: closing the file. When the
+    /// Pads a system/backup/call track up to `end` during `finish()`, stopping immediately if the writer fails or
+    /// the track fails to advance.
+    private func padTrack(_ track: SystemTrack, upTo end: CMTime) {
+        guard writer?.status == .writing || track.file != nil else { return }
+        for _ in 0..<3 {
+            if let input = track.input {
+                guard writer?.status == .writing else { break }
+                var waited = 0
+                while !input.isReadyForMoreMediaData, waited < 200, writer?.status == .writing {
+                    usleep(5000)
+                    waited += 1
+                }
+                guard input.isReadyForMoreMediaData, writer?.status == .writing else { break }
+            }
+            let before = track.end
+            fill(track, upTo: end)
+            if let reached = track.end, CMTimeGetSeconds(CMTimeSubtract(end, reached)) < 0.001 { break }
+            if track.end == before { break }
+        }
+    }
+
+    /// After the capture has stopped. Ends the recording on the queue the buffers are appended on: the tracks are
+    /// brought to the length of the recording and the inputs are marked as finished here, so no append can run
+    /// alongside or after that. What it returns is what is left to do off the queue: closing the file. When the
     /// session never started, the empty file or package is removed here and there is nothing to close.
     func finish() -> Finished {
         isCapturing = false
         let sessionStarted = sessionStart != nil
         let writer = self.writer
-        if recording.recordMic, let input = micInput {
-            // Bring the microphone track to the length of the recording, whatever the microphone delivered
-            if sessionStarted, let end = stopEnd(), writer?.status == .writing {
+        if sessionStarted {
+            // Static screens only repeat once a second (0.5 s behind `now`); if stopCapture lingered while audio
+            // kept arriving, repeat the last frame once so video never finishes more than 2 s shorter than audio.
+            if !recording.audioOnly, writer?.status == .writing,
+               let videoInput, let lastVideo = videoEnd, let last = lastPTS, lastVideoFrame != nil {
+                let target = presentOnTimeline().map { min($0, last) } ?? last
+                if CMTimeGetSeconds(CMTimeSubtract(target, lastVideo)) > MovieWriter.videoStallSeconds + 0.5 {
+                    detachLastVideoFrame()
+                    if let repeated = lastVideoFrame, target > (videoPTS ?? .zero) {
+                        // Give the final repeated frame an explicit short duration so AVAssetWriter does not reuse
+                        // the multi-second gap from the previous frame as this frame's trailing duration.
+                        let frameDuration = CMTime(value: 1, timescale: 30)
+                        let timing = CMSampleTimingInfo(duration: frameDuration, presentationTimeStamp: target, decodeTimeStamp: .invalid)
+                        if let again = try? CMSampleBuffer(copying: repeated, withNewTiming: [timing]) {
+                            var waited = 0
+                            while !videoInput.isReadyForMoreMediaData && waited < 200 && writer?.status == .writing {
+                                usleep(5000)
+                                waited += 1
+                            }
+                            if writer?.status == .writing && videoInput.isReadyForMoreMediaData && videoInput.append(again) {
+                                videoPTS = target
+                                noteVideoEnd(target)
+                                noteEnd(target)
+                            }
+                        }
+                    }
+                }
+            }
+            let end = stopEnd()
+            if recording.recordMic, let input = micInput, let end, writer?.status == .writing {
+                // Bring the microphone track to the length of the recording, whatever the microphone delivered
                 micConverter?.fill(upTo: end) { buffer in
                     var waited = 0
-                    while !input.isReadyForMoreMediaData && waited < 200 {
+                    while !input.isReadyForMoreMediaData && waited < 200 && writer?.status == .writing {
                         usleep(5000)
                         waited += 1
                     }
-                    return input.isReadyForMoreMediaData && input.append(buffer)
+                    return writer?.status == .writing && input.isReadyForMoreMediaData && input.append(buffer)
                 }
             }
-            input.markAsFinished()
-        }
-        // The call tap's track is silence up to a second behind the present whenever no call plays, which is most of
-        // the time: brought to the recording's end, so the file's tracks are of one length
-        if sessionStarted, let call, let end = stopEnd(), writer?.status == .writing || call.file != nil {
-            for _ in 0..<3 {
-                var waited = 0
-                while let input = call.input, !input.isReadyForMoreMediaData, waited < 200 {
-                    usleep(5000)
-                    waited += 1
-                }
-                fill(call, upTo: end)
-                if let reached = call.end, CMTimeGetSeconds(CMTimeSubtract(end, reached)) < 0.001 { break }
+            // Close live tap spans before padding trailing silence so finish-padding is never marked tap-alive
+            tapSpans?.interrupted()
+            callSpans?.interrupted()
+            if let end {
+                if let system { padTrack(system, upTo: end) }
+                if let backup { padTrack(backup, upTo: end) }
+                if let call { padTrack(call, upTo: end) }
             }
         }
         if let converter = micConverter { RecLog.write(converter.summary) }
@@ -1058,10 +1188,13 @@ final class MovieWriter {
         if futureBuffers > 0 || futureEnds > 0 {
             RecLog.write("Left out for lying beyond the present: \(futureBuffers) buffers, \(futureEnds) ends")
         }
-        videoInput?.markAsFinished()
-        system?.input?.markAsFinished()
-        backup?.input?.markAsFinished()
-        call?.input?.markAsFinished()
+        if sessionStarted {
+            micInput?.markAsFinished()
+            videoInput?.markAsFinished()
+            system?.input?.markAsFinished()
+            backup?.input?.markAsFinished()
+            call?.input?.markAsFinished()
+        }
         // Closes the audio files
         system?.file = nil
         backup?.file = nil
@@ -1071,8 +1204,7 @@ final class MovieWriter {
         callSpans?.close()
         callSpans = nil
         if !sessionStarted {
-            // Nothing was appended, so there is nothing to close, and an empty file is not a recording. Once the
-            // inputs are finished `cancelWriting` leaves the file behind, so `cancel` removes what was created.
+            // Nothing was appended, so there is nothing to close, and an empty file is not a recording.
             cancel()
         }
         let frame = firstFrame
@@ -1165,7 +1297,7 @@ final class MovieWriter {
         guard longest > 0 else { return nil }
         if longest > side { image = image.transformed(by: CGAffineTransform(scaleX: side / longest, y: side / longest)) }
         let bounds = image.extent.integral.intersection(image.extent)
-        guard !bounds.isEmpty, let rendered = CIContext().createCGImage(image, from: bounds) else { return nil }
+        guard !bounds.isEmpty, let rendered = MovieWriter.thumbnailContext.createCGImage(image, from: bounds) else { return nil }
         return NSImage(cgImage: rendered, size: .zero)
     }
 
@@ -1216,7 +1348,7 @@ final class MovieWriter {
 
     /// The frame with `pts` as its time, or the frame itself when that is its time already
     static func retimed(_ frame: CMSampleBuffer, to pts: CMTime) -> CMSampleBuffer? {
-        guard pts.isValid else { return nil }
+        guard pts.isNumeric else { return nil }
         if frame.presentationTimeStamp == pts { return frame }
         let timing = CMSampleTimingInfo(duration: frame.duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         return try? CMSampleBuffer(copying: frame, withNewTiming: [timing])
@@ -1274,12 +1406,12 @@ final class MovieWriter {
 
     /// Returns the buffer with `offset` subtracted from its timestamps, or the buffer itself when there is nothing to shift
     static func retime(_ sample: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
-        guard offset.isValid else { return nil }
+        guard offset.isNumeric else { return nil }
         if offset.value == 0 { return sample }
         guard var timing = try? sample.sampleTimingInfos(), !timing.isEmpty else { return nil }
         for i in timing.indices {
             timing[i].presentationTimeStamp = CMTimeSubtract(timing[i].presentationTimeStamp, offset)
-            if timing[i].decodeTimeStamp.isValid { timing[i].decodeTimeStamp = CMTimeSubtract(timing[i].decodeTimeStamp, offset) }
+            if timing[i].decodeTimeStamp.isNumeric { timing[i].decodeTimeStamp = CMTimeSubtract(timing[i].decodeTimeStamp, offset) }
         }
         return try? CMSampleBuffer(copying: sample, withNewTiming: timing)
     }
@@ -1289,10 +1421,20 @@ final class MovieWriter {
 // For Sonoma updated to https://developer.apple.com/forums/thread/727709
 extension CMSampleBuffer {
     var asPCMBuffer: AVAudioPCMBuffer? {
-        try? self.withAudioBufferList { audioBufferList, _ -> AVAudioPCMBuffer? in
-            guard let absd = self.formatDescription?.audioStreamBasicDescription else { return nil }
-            guard let format = AVAudioFormat(standardFormatWithSampleRate: absd.mSampleRate, channels: absd.mChannelsPerFrame) else { return nil }
-            return AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: audioBufferList.unsafePointer)
+        guard let absd = formatDescription?.audioStreamBasicDescription,
+              absd.mFormatID == kAudioFormatLinearPCM,
+              absd.mSampleRate > 0,
+              absd.mChannelsPerFrame > 0,
+              absd.mBitsPerChannel == 32,
+              absd.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              absd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+              (absd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0 || absd.mChannelsPerFrame == 1),
+              let format = AVAudioFormat(standardFormatWithSampleRate: absd.mSampleRate, channels: absd.mChannelsPerFrame) else { return nil }
+        return try? withAudioBufferList { audioBufferList, blockBuffer -> AVAudioPCMBuffer? in
+            guard audioBufferList.count == Int(absd.mChannelsPerFrame) else { return nil }
+            return AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: audioBufferList.unsafePointer, deallocator: { _ in
+                withExtendedLifetime(blockBuffer) {}
+            })
         }
     }
 }

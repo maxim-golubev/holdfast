@@ -50,7 +50,7 @@ func recoveryTests() async {
         expectEqual(try names(in: folder), [
             "Recording at A (damaged).mp4",
             "Recording at B.mp4", "Recording at B (unmixed, 2 audio tracks).mp4",
-            "Recording at C (unmixed, 2 audio tracks).mp4",
+            "Recording at C (recovered).mp4",
             "Recording at D (incomplete mix).mp4", "Recording at D.mp4", "Recording at D (unmixed, 2 audio tracks).mp4",
             "Recording at E (damaged).m4a",
             "Recording at F (recovered).m4a",
@@ -64,7 +64,7 @@ func recoveryTests() async {
         func line(_ name: String) -> String { lines.first { $0.contains("\"\(name)\"") } ?? "" }
         expect(line("Recording at A (damaged).mp4").contains("cannot be opened"), "damaged: \(lines)")
         expect(line("Recording at B.mp4").contains("complete recording") && line("Recording at B.mp4").contains("mixed now"), "mixed: \(lines)")
-        expect(line("Recording at C (unmixed, 2 audio tracks).mp4").contains("failed"), "not mixable: \(lines)")
+        expect(line("Recording at C (recovered).mp4").contains("failed") && !line("Recording at C (recovered).mp4").contains("two separate audio tracks"), "not mixable: \(lines)")
         expect(line("Recording at E (damaged).m4a").contains("cannot be opened"), "an audio file that does not open: \(lines)")
         expect(line("Recording at F (recovered).m4a").contains("not finished (2s); its last seconds may be missing"), "an audio file that opens, with its length: \(lines)")
         expect(line("Recording at G (recovered).qma").contains("sys.m4a cannot be opened"), "a package says which file does not open: \(lines)")
@@ -193,5 +193,54 @@ func recoveryTests() async {
         expect(line.contains("in the way"), "says why it was not mixed: \(line)")
         expectEqual(try names(in: folder), ["Recording at W.mixing.mp4", "Recording at W (unmixed, 2 audio tracks).mp4"], "the folder afterwards")
         expectEqual(try Data(contentsOf: inTheWay), Data("earlier mix".utf8), "the file in the way is untouched")
+    }
+
+    await test("Recovery: sound-only .qma killed mid-merge cleans sys.mixing.*, merges backup with spans, and cleans orphaned spans") {
+        let folder = try Suite.folder("recovery-qma-mid-merge")
+        // Case 1: already-renamed `.qma` package killed mid-merge (contains `sys.mixing.m4a`, `sys-backup.m4a`, plus spans beside it)
+        let closedPkg = folder.appendingPathComponent("Recording at M.qma")
+        try FileManager.default.createDirectory(at: closedPkg, withIntermediateDirectories: false)
+        try QmaInfo(format: "m4a", encoder: "aac", exportMP3: false).write(package: closedPkg)
+        // Tap silent from 1..<2 s, backup has 1000 Hz throughout
+        try TestMovie.writeAudio(to: closedPkg.appendingPathComponent("sys.m4a"), seconds: 3) { $0 >= 1 && $0 < 2 ? 0 : 0.2 }
+        try TestMovie.writeAudio(to: closedPkg.appendingPathComponent("sys-backup.m4a"), seconds: 3) { _ in 0.25 }
+        try toneFile(closedPkg.appendingPathComponent("mic.m4a"), seconds: 3)
+        try Data("partial merge".utf8).write(to: closedPkg.appendingPathComponent("sys.mixing.m4a"))
+        let closedSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at M").path)
+        try (TapSpans.line(alive: 0) + TapSpans.line(dead: 1) + TapSpans.line(alive: 2)).write(to: closedSpans, atomically: true, encoding: .utf8)
+
+        // Case 2: `.recording.qma` killed mid-merge
+        let rawPkg = folder.appendingPathComponent("Recording at N.recording.qma")
+        try FileManager.default.createDirectory(at: rawPkg, withIntermediateDirectories: false)
+        try QmaInfo(format: "m4a", encoder: "aac", exportMP3: false).write(package: rawPkg)
+        try TestMovie.writeAudio(to: rawPkg.appendingPathComponent("sys.m4a"), seconds: 3) { $0 >= 1 && $0 < 2 ? 0 : 0.2 }
+        try TestMovie.writeAudio(to: rawPkg.appendingPathComponent("sys-backup.m4a"), seconds: 3) { _ in 0.25 }
+        try toneFile(rawPkg.appendingPathComponent("mic.m4a"), seconds: 3)
+        try Data("partial merge".utf8).write(to: rawPkg.appendingPathComponent("sys.mixing.m4a"))
+        let rawSpans = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at N").path)
+        try (TapSpans.line(alive: 0) + TapSpans.line(dead: 1) + TapSpans.line(alive: 2)).write(to: rawSpans, atomically: true, encoding: .utf8)
+
+        // Case 3: orphaned spans with no matching leftover
+        let orphanTap = RecordingFileStore.tapSpansURL(base: folder.appendingPathComponent("Recording at Orphan").path)
+        let orphanCall = RecordingFileStore.callSpansURL(base: folder.appendingPathComponent("Recording at Orphan").path)
+        try TapSpans.line(alive: 0).write(to: orphanTap, atomically: true, encoding: .utf8)
+        try TapSpans.line(alive: 0).write(to: orphanCall, atomically: true, encoding: .utf8)
+
+        let store = RecordingFileStore(directory: folder.path)
+        expectEqual(Set(store.orphanedSpans().map(\.lastPathComponent)), ["Recording at Orphan.tap-alive.txt", "Recording at Orphan.call-alive.txt"], "only truly orphaned spans are flagged")
+
+        let search = RecordingRecovery.search(current: folder.path, remembered: [])
+        expectEqual(Set(search.found.flatMap(\.leftovers).map { $0.url.lastPathComponent }), ["Recording at M.qma", "Recording at N.recording.qma"], "both mid-merge packages detected")
+        let recovered = await RecordingRecovery.recover(folders: search.found, audioSettings: settings) { _ in }
+        expect(!FileManager.default.fileExists(atPath: closedPkg.appendingPathComponent("sys.mixing.m4a").path), "stale sys.mixing.m4a removed from closed package")
+        expect(FileManager.default.fileExists(atPath: closedPkg.appendingPathComponent("sys-tap.m4a").path), "original tap kept inside closed package")
+        expect(try TestMovie.level(of: closedPkg.appendingPathComponent("sys.m4a"), from: 1.2, to: 1.8) > 0.1, "outage in closed package filled from backup")
+        let recoveredN = folder.appendingPathComponent("Recording at N (recovered).qma")
+        expect(FileManager.default.fileExists(atPath: recoveredN.path), ".recording.qma renamed to (recovered).qma")
+        expect(!FileManager.default.fileExists(atPath: recoveredN.appendingPathComponent("sys.mixing.m4a").path), "stale sys.mixing.m4a removed from recovered package")
+        expect(try TestMovie.level(of: recoveredN.appendingPathComponent("sys.m4a"), from: 1.2, to: 1.8) > 0.1, "outage in recovered package filled from backup")
+        expect(!FileManager.default.fileExists(atPath: closedSpans.path) && !FileManager.default.fileExists(atPath: rawSpans.path), "spans removed after merge")
+        expect(!FileManager.default.fileExists(atPath: orphanTap.path) && !FileManager.default.fileExists(atPath: orphanCall.path), "orphaned spans cleaned up")
+        expect(store.leftovers().isEmpty && recovered.cleared == [RecordingFolders.standard(folder.path)], "folder is clean afterwards")
     }
 }

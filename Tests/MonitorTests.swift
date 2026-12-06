@@ -388,4 +388,22 @@ func monitorTests() async {
         expectEqual(run.fills("video"), before + 1, "the second continues the tracks")
         expectEqual(run.notified, [], "and nothing was reported about the pause")
     }
+
+    await test("monitor: pausing before the session starts does not count paused time toward start timeout") {
+        let run = try MonitorRun("monitor-pre-session-pause")
+        run.writer.sessionStart = nil
+        run.ticks(after: 0, through: 2)
+        expectEqual(run.warning, nil, "2 s unpaused is not yet a warning")
+        run.queue.sync { run.writer.isPaused = true }
+        run.ticks(after: 2, through: 12)
+        expectEqual(run.warning, nil, "nothing warned while paused")
+        run.queue.sync {
+            run.writer.isPaused = false
+            run.monitor.pauseToggled()
+        }
+        run.ticks(after: 12, through: 14)
+        expectEqual(run.warning, nil, "only 4 s of unpaused waiting total after resume")
+        run.tick(at: 16)
+        expectEqual(run.warning, "Nothing is being recorded yet", "warns once unpaused wait passes 5 s")
+    }
 }

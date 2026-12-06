@@ -345,12 +345,15 @@ final class SystemAudioSource {
 
     /// The tap runs and delivers only zeros while the Mac plays sound (`SilentTap`, decided by the writer from what
     /// the tracks hold): it is torn down and built again like one that stopped delivering, the next construction
-    /// after the same one failed twice. Any thread.
-    func rebuildDeaf() {
+    /// after the same one failed twice. `generation` defaults to the active generation when called, so a queued
+    /// rebuild never tears down a tap that was already replaced before `control` runs. Any thread.
+    func rebuildDeaf(generation target: Int? = nil) {
+        let expected = target ?? delivering.load(ordering: .acquiring)
+        guard expected > 0 else { return }
         control.async { [self] in
-            guard !stopped, tap != nil else { return }
+            guard !stopped, tap != nil, generation == expected else { return }
             deaf = true
-            failed(generation: generation, "it delivers only zeros while the Mac plays sound")
+            failed(generation: expected, "it delivers only zeros while the Mac plays sound")
         }
     }
 
@@ -512,7 +515,9 @@ final class SystemAudioSource {
         }
         lastDelivery.store(DispatchTime.now().uptimeNanoseconds, ordering: .releasing)
         let arrival = clock.map { $0() } ?? CMTimeAdd(buffer.presentationTimeStamp, buffer.duration)
-        sampleQueue.async { [weak self] in self?.handOn(buffer, generation: generation, arrival: arrival, zeroed: zeroed) }
+        // Capture `self` strongly so tail buffers already queued before `stop()` / `CallAudioSource.refresh()` are
+        // still delivered instead of dropped; `delivering.store(0)` + `tap.stop()` immediately bounds the tail.
+        sampleQueue.async { self.handOn(buffer, generation: generation, arrival: arrival, zeroed: zeroed) }
     }
 
     // MARK: - Sample queue
@@ -530,7 +535,7 @@ final class SystemAudioSource {
         // The buffer ends when it arrived. The tap made it so; one given a clock's time instead is moved there.
         var stamped = buffer
         let start = CMTimeSubtract(arrival, buffer.duration)
-        if start.isValid, start != buffer.presentationTimeStamp,
+        if start.isNumeric, start != buffer.presentationTimeStamp,
            let moved = MovieWriter.retime(buffer, by: CMTimeSubtract(buffer.presentationTimeStamp, start)) {
             stamped = moved
         }
@@ -541,6 +546,7 @@ final class SystemAudioSource {
             if unconverted == SystemAudioSource.unconvertedLimit, !conversionFailureLogged {
                 conversionFailureLogged = true
                 RecLog.write("\(role.subject): the \(role.tap)'s buffers cannot be converted (\(unconverted) in a row) and are left out\(role.meanwhile)")
+                control.async { [weak self] in self?.failed(generation: generation, "its buffers cannot be converted") }
             }
             return
         }
@@ -596,7 +602,7 @@ final class CallAudioSource {
             }, unwatch: { hardware.unwatch($0) }, constructions: {
                 TapClock.callOrder(builtIn: hardware.builtInOutputDevice())
             }, makeTap: { processes, clock, queue, deliver, outputChanged in
-                try SystemAudioTap(hardware: hardware, clock: clock, processes: processes, queue: queue, deliver: deliver, outputChanged: outputChanged)
+                try SystemAudioTap(hardware: hardware, clock: clock, processes: processes, logName: "Call audio tap", queue: queue, deliver: deliver, outputChanged: outputChanged)
             })
         }
 
@@ -727,7 +733,7 @@ final class CallAudioSource {
 enum SystemAudioPermission {
     private static let service = "kTCCServiceAudioCapture" as CFString
     private typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
-    private typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> Void
+    private typealias Request = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> DarwinBoolean
 
     private static let framework: UnsafeMutableRawPointer? = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
 
@@ -751,6 +757,17 @@ enum SystemAudioPermission {
     /// cannot be asked for
     static func request(_ done: @escaping (Bool?) -> Void) {
         guard let request = function("TCCAccessRequest", as: Request.self) else { return done(nil) }
-        request(service, nil) { granted in done(granted) }
+        let lock = NSLock()
+        var completed = false
+        let finish: (Bool?) -> Void = { granted in
+            lock.lock()
+            let first = !completed
+            completed = true
+            lock.unlock()
+            if first { done(granted) }
+        }
+        if !request(service, nil, { granted in finish(granted) }).boolValue {
+            finish(nil)
+        }
     }
 }

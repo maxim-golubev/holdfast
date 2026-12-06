@@ -27,7 +27,7 @@ func toneStrengths(_ url: URL, track index: Int? = 0, frequencies: [Double]) thr
     var mono = [Float]()
     if let index {
         let asset = AVURLAsset(url: url)
-        let tracks = asset.tracks(withMediaType: .audio).sorted { $0.trackID < $1.trackID }
+        let tracks = try loadAudioTracksSync(asset)
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: tracks[index], outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
@@ -449,5 +449,74 @@ func backupTests() async {
         _ = try await full.close()
         let four = await RecordingMixer.inspect(full.recording.rawURL)
         expect(four.audioTracks == 4 && four.hasCallAudio && four.hasMicrophone, "four tracks, the call tap's and the microphone's among them")
+    }
+
+    await test("backup: verify accepts no-mic tap mix when silent system audio ended earlier than padded call track, and checks separated microphone track") {
+        let folder = try Suite.folder("backup-verify-lengths")
+        // Source: 4 s video, system & backup end at 2.6 s (within 2 s of video, >1 s shorter than 4 s call track)
+        let run = try TestRecording(folder: "backup-verify-nomic", microphone: false, settings: ["remuxAudio": true, "recordWinSound": true], tap: true)
+        try run.writer.prepareVideo(width: 320, height: 240)
+        run.writer.startCapturing()
+        for step in 0..<40 {
+            let t = Double(step) / 10
+            try run.frame(t)
+            if t < 2.6 {
+                run.writer.write(CaptureSample(kind: .audio, buffer: try toneBuffer(frequency: 440, at: t, pts: run.at(t)), pts: run.at(t)))
+                run.writer.write(CaptureSample(kind: .backupAudio, buffer: try toneBuffer(frequency: 1000, at: t, pts: run.at(t)), pts: run.at(t)))
+            }
+            let target = run.at(t + 0.1 - 1)
+            if CMTimeGetSeconds(CMTimeSubtract(target, run.writer.callEndPTS ?? run.at(0))) >= 0.5 { run.writer.fillCallAudio(upTo: target) }
+            usleep(10_000)
+        }
+        _ = try await run.close()
+        let mixURL = try require(run.recording.mixURL, "mix url")
+        let spans = TapSpans.read(try require(run.recording.tapSpansURL, "spans"))
+        let plan = try await RecordingMixer.mix(source: run.recording.rawURL, output: mixURL, fileType: .mp4, audioSettings: run.recording.audioSettings, tapSpans: spans) { _ in }
+        try await RecordingMixer.verify(source: run.recording.rawURL, output: mixURL, plan: plan)
+
+        // Separate microphone: verify rejects a mix whose separated microphone track is truncated
+        let sepRun = try recordWithBackup("backup-verify-sep", seconds: 4, remux: false, tapDead: { _ in false })
+        _ = try await sepRun.close()
+        let sepPlan = RecordingMixer.MixPlan(segments: [.init(start: 0, end: 4, source: .tap)], separateMicrophone: true)
+        let shortMic = folder.appendingPathComponent("short-mic.mp4")
+        // Build a 2-audio-track movie where track 0 is 4 s and track 1 (microphone) is only 1 s
+        let writer = try AVAssetWriter(outputURL: shortMic, fileType: .mp4)
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 240
+        ])
+        videoInput.expectsMediaDataInRealTime = true
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 240
+        ])
+        let sysInput = AVAssetWriterInput(mediaType: .audio, outputSettings: TestMovie.aac)
+        sysInput.expectsMediaDataInRealTime = true
+        let micInput = AVAssetWriterInput(mediaType: .audio, outputSettings: TestMovie.aac)
+        micInput.expectsMediaDataInRealTime = true
+        writer.add(videoInput); writer.add(sysInput); writer.add(micInput)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+        for step in 0..<40 {
+            let t = Double(step) / 10
+            let pts = CMTime(value: CMTimeValue(step * 4800), timescale: 48000)
+            while videoInput.isReadyForMoreMediaData == false && writer.status == .writing { usleep(1_000) }
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary, &pb)
+            if let pb { _ = adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(step), timescale: 10)) }
+            while sysInput.isReadyForMoreMediaData == false && writer.status == .writing { usleep(1_000) }
+            _ = sysInput.append(try toneBuffer(frequency: 440, at: t, pts: pts))
+            if step < 10 {
+                while micInput.isReadyForMoreMediaData == false && writer.status == .writing { usleep(1_000) }
+                _ = micInput.append(try toneBuffer(frequency: 3000, at: t, pts: pts, amplitude: 0.01))
+                if step == 9 { micInput.markAsFinished() }
+            }
+        }
+        videoInput.markAsFinished()
+        sysInput.markAsFinished()
+        await writer.finishWriting()
+        let rejected = await expectThrows("truncated separated mic track") {
+            try await RecordingMixer.verify(source: sepRun.recording.rawURL, output: shortMic, plan: sepPlan)
+        }
+        expect(rejected.contains("microphone"), "the reason names the microphone track: \(rejected)")
     }
 }

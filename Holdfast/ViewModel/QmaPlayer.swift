@@ -11,7 +11,7 @@ import SwiftUI
 
 struct QmaPlayerView: View {
     @Binding var document: QmaPackage
-    @State var fileURL: URL
+    let fileURL: URL
     @State private var overPlay: Bool = false
     @State private var overStop: Bool = false
     @State private var overSave: Bool = false
@@ -119,7 +119,8 @@ struct QmaPlayerView: View {
                                 .cornerRadius(6)
                                 .foregroundColor(.secondary.opacity(overExport ? 0.1 : 0.00001))
                             if audioPlayerManager.exporting {
-                                ActivityIndicator()
+                                ProgressView()
+                                    .controlSize(.small)
                             } else {
                                 Image(systemName: "square.and.arrow.up")
                                     .font(.system(size: 18))
@@ -132,7 +133,7 @@ struct QmaPlayerView: View {
                     .help("Export")
                     .accessibilityLabel("Export")
                     .frame(width: 30, height: 30)
-                    .disabled(audioPlayerManager.exporting)
+                    .disabled(audioPlayerManager.exporting || audioPlayerManager.isExportPanelOpen)
                     .onHover { hovering in overExport = hovering }
                 }
                 
@@ -155,9 +156,9 @@ struct QmaPlayerView: View {
             w.isMovableByWindowBackground = true
             w.titlebarAppearsTransparent = true
         }, onWindowActive: { w in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { w?.titlebarAppearsTransparent = true }
+            w?.titlebarAppearsTransparent = true
         }, onWindowDeactivate: { w in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { w?.titlebarAppearsTransparent = true }
+            w?.titlebarAppearsTransparent = true
         }, onWindowClose: { audioPlayerManager.reset() }))
     }
     
@@ -245,10 +246,12 @@ struct VolumeSlider: View {
                 .compositingGroup()
                 .gesture(DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        guard geometry.size.width > 0 else { return }
                         self.percentage = min(max(0, Float(value.location.x / geometry.size.width) * maxValue), maxValue)
                         self.isDragging = true
                     }
                     .onEnded { value in
+                        guard geometry.size.width > 0 else { return }
                         self.percentage = min(max(0, Float(value.location.x / geometry.size.width) * maxValue), maxValue)
                         self.isDragging = false
                     }
@@ -302,6 +305,7 @@ struct PlayerSlider: View {
                     .compositingGroup()
                     .gesture(DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            guard geometry.size.width > 0 else { return }
                             // Update temporary percentage during dragging
                             self.temporaryPercentage = min(max(0, Double(value.location.x / geometry.size.width)), 1)
                             self.isDragging = true // Indicate dragging
@@ -352,6 +356,7 @@ class AudioPlayerManager: ObservableObject {
     @Published var isPlaying: Bool = false
     @Published var shouldPlay: Bool = false
     @Published var exporting: Bool = false
+    @Published private(set) var isExportPanelOpen: Bool = false
     @Published var audioLength: TimeInterval = 0
     @Published var sysVol: Float = 1.0 {
         didSet {
@@ -368,8 +373,10 @@ class AudioPlayerManager: ObservableObject {
     private var playerNode1 = AVAudioPlayerNode()
     private var playerNode2 = AVAudioPlayerNode()
     private var mixerNode = AVAudioMixerNode()
+    /// The player node covering the full `audioLength` (whichever of the two files is longer)
+    private var timingNode: AVAudioPlayerNode
     private var timer: Timer?
-    private var lastStartFramePosition = AVAudioFramePosition(0.0)
+    private var lastStartTime: TimeInterval = 0
     /// Whether the players hold what is left to play: a pause keeps it, so Play only resumes them
     private var scheduled = false
     private var audioFile1: AVAudioFile?
@@ -381,6 +388,7 @@ class AudioPlayerManager: ObservableObject {
     private var exportPanel: NSSavePanel?
     private var exportEnding = "m4a"
     private var outputObserver: NSObjectProtocol?
+    private var measureTask: Task<Void, Never>?
     /// "Level Voices" as the setting was when the package was opened: its two files are then played, and exported,
     /// at the gains the setting gives them, with the volumes set here on top
     private var levelsVoices = false
@@ -391,6 +399,7 @@ class AudioPlayerManager: ObservableObject {
     private var measuredLevels: (system: Float, microphone: Float)?
     
     init() {
+        timingNode = playerNode1
         setupAudioEngine()
         // A change of the output (AirPods connected, a call app switching them to the headset profile) stops the
         // engine and uninitializes it: what was playing has stopped
@@ -400,26 +409,17 @@ class AudioPlayerManager: ObservableObject {
     }
 
     deinit {
+        measureTask?.cancel()
+        stopProgressTimer()
         if let observer = outputObserver { NotificationCenter.default.removeObserver(observer) }
+        engine.stop()
     }
     
-    /// The engine plays the two files. An export does not use it: it is the mixer's own sum (`RecordingMixer.mixPackage`).
+    /// Attaches the nodes without starting the engine: `play()` starts it on demand, and `loadAudioFiles` connects
+    /// each player node with its file's own `processingFormat` so `AVAudioMixerNode` converts rates and channels.
     private func setupAudioEngine() {
         for node in [playerNode1, playerNode2, mixerNode] { engine.attach(node) }
-        
-        guard let outputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false) else {
-            print("Audio engine: no output format")
-            return
-        }
-        engine.connect(playerNode1, to: mixerNode, format: outputFormat)
-        engine.connect(playerNode2, to: mixerNode, format: outputFormat)
-        engine.connect(mixerNode, to: engine.mainMixerNode, format: outputFormat)
-        do {
-            try engine.start()
-        } catch {
-            // Play tries again and says so when it cannot
-            print("Audio engine start error: \(error)")
-        }
+        engine.connect(mixerNode, to: engine.mainMixerNode, format: nil)
     }
 
     /// Starts the engine unless it runs. False, after telling the user, when it cannot: Play must not show Pause
@@ -435,27 +435,38 @@ class AudioPlayerManager: ObservableObject {
         }
     }
 
-    /// The engine stopped for a new output. Playing stops where it was, and Play goes on from there on the new output.
+    /// The engine stopped for a new output. Playing stops where it was; Play resumes from `progress * audioLength`.
     private func outputChanged() {
-        let position = progress * audioLength
         playerNode1.stop()
         playerNode2.stop()
         scheduled = false
         stopProgressTimer()
         isPlaying = false
-        guard audioFile1 != nil, startEngine() else { return }
-        seek(to: position)
+        shouldPlay = false
     }
     
     /// Opens the system audio and microphone files of the package, at the volumes it was saved with
     func loadAudioFiles(package: URL, info: QmaInfo) throws {
+        stop()
+        engine.stop()
+        measureTask?.cancel()
+        measureTask = nil
         self.info = info
         packageURL = package
         let system = try AVAudioFile(forReading: info.systemAudio(in: package))
         let microphone = try AVAudioFile(forReading: info.microphone(in: package))
+        engine.disconnectNodeOutput(playerNode1)
+        engine.disconnectNodeOutput(playerNode2)
+        engine.connect(playerNode1, to: mixerNode, format: system.processingFormat)
+        engine.connect(playerNode2, to: mixerNode, format: microphone.processingFormat)
         audioFile1 = system
         audioFile2 = microphone
-        audioLength = Double(system.length) / system.processingFormat.sampleRate
+        let sysRate = system.processingFormat.sampleRate
+        let micRate = microphone.processingFormat.sampleRate
+        let sysLen = sysRate > 0 ? Double(system.length) / sysRate : 0
+        let micLen = micRate > 0 ? Double(microphone.length) / micRate : 0
+        audioLength = max(sysLen, micLen)
+        timingNode = sysLen >= micLen ? playerNode1 : playerNode2
         levels = (1, 1)
         measuredLevels = nil
         sysVol = info.sysVol
@@ -467,14 +478,16 @@ class AudioPlayerManager: ObservableObject {
     /// Measures how loud each of the two files is (`RecordingMixer.packageLeveling`, off the main thread) and plays
     /// them at the gains that follow, as the export mixes them. A package that cannot be measured plays as recorded.
     private func measureLevels(of package: URL, info: QmaInfo) {
-        Task { @MainActor [weak self] in
+        measureTask?.cancel()
+        measureTask = Task { @MainActor [weak self] in
             do {
                 let applied = try await RecordingMixer.packageLeveling(system: info.systemAudio(in: package), microphone: info.microphone(in: package))
-                guard let self, self.packageURL == package, self.audioFile1 != nil else { return }
+                guard !Task.isCancelled, let self, self.packageURL == package, self.audioFile1 != nil else { return }
                 self.measuredLevels = (applied.system.factor, applied.microphone?.factor ?? 1)
                 if !self.isPlaying { self.useMeasuredLevels() }
             } catch {
-                print("Level Voices: the package could not be measured: \(error.localizedDescription)")
+                guard !Task.isCancelled else { return }
+                RecLog.write("Level Voices: the package could not be measured: \(error.localizedDescription)")
             }
         }
     }
@@ -488,11 +501,14 @@ class AudioPlayerManager: ObservableObject {
     }
     
     func play() {
-        guard let audioFile1 = audioFile1, let audioFile2 = audioFile2, startEngine() else { return }
+        guard audioFile1 != nil, audioFile2 != nil, audioLength > 0 else { return }
         if !scheduled {
-            playerNode1.scheduleFile(audioFile1, at: nil, completionHandler: nil)
-            playerNode2.scheduleFile(audioFile2, at: nil, completionHandler: nil)
-            scheduled = true
+            let resumeTime = progress * audioLength
+            let startAt = (resumeTime > 0 && resumeTime < audioLength) ? resumeTime : 0
+            guard startEngine(), scheduleFiles(from: startAt) else { return }
+            progress = startAt / audioLength
+        } else {
+            guard startEngine() else { return }
         }
         playerNode1.play()
         playerNode2.play()
@@ -514,55 +530,74 @@ class AudioPlayerManager: ObservableObject {
         playerNode2.stop()
         scheduled = false
         stopProgressTimer()
-        lastStartFramePosition = AVAudioFramePosition(0.0)
+        lastStartTime = 0
         progress = 0.0
         isPlaying = false
         useMeasuredLevels()
     }
+
+    /// Schedules each file from `time` seconds using that file's own sample rate. Returns false when nothing remains.
+    private func scheduleFiles(from time: Double) -> Bool {
+        guard let audioFile1, let audioFile2, audioLength > 0 else { return false }
+        let clampedTime = min(max(0, time), audioLength)
+        let rate1 = audioFile1.processingFormat.sampleRate
+        let rate2 = audioFile2.processingFormat.sampleRate
+        let startFrame1 = rate1 > 0 ? AVAudioFramePosition(clampedTime * rate1) : audioFile1.length
+        let startFrame2 = rate2 > 0 ? AVAudioFramePosition(clampedTime * rate2) : audioFile2.length
+        let remaining1 = audioFile1.length - startFrame1
+        let remaining2 = audioFile2.length - startFrame2
+        guard remaining1 > 0 || remaining2 > 0 else { return false }
+        lastStartTime = clampedTime
+        if remaining1 > 0 {
+            playerNode1.scheduleSegment(audioFile1, startingFrame: startFrame1, frameCount: AVAudioFrameCount(clamping: remaining1), at: nil, completionHandler: nil)
+        }
+        if remaining2 > 0 {
+            playerNode2.scheduleSegment(audioFile2, startingFrame: startFrame2, frameCount: AVAudioFrameCount(clamping: remaining2), at: nil, completionHandler: nil)
+        }
+        scheduled = true
+        return true
+    }
     
     func seek(to time: Double) {
-        guard let audioFile1 = audioFile1, let audioFile2 = audioFile2 else { return }
+        guard audioFile1 != nil, audioFile2 != nil, audioLength > 0 else {
+            stop()
+            return
+        }
         playerNode1.stop()
         playerNode2.stop()
         scheduled = false
         stopProgressTimer()
         useMeasuredLevels()
         
-        let startFrame = AVAudioFramePosition(time * audioFile1.processingFormat.sampleRate)
-        let remaining = audioFile1.length - startFrame
-        if remaining > 0 {
-            let frameCount = AVAudioFrameCount(clamping: remaining)
-            lastStartFramePosition = startFrame
-            playerNode1.scheduleSegment(audioFile1, startingFrame: startFrame, frameCount: frameCount, at: nil, completionHandler: nil)
-            // The second file may be the shorter one (a recovered package): only what it has from there on
-            let remaining2 = audioFile2.length - startFrame
-            if remaining2 > 0 {
-                playerNode2.scheduleSegment(audioFile2, startingFrame: startFrame, frameCount: AVAudioFrameCount(clamping: min(remaining, remaining2)), at: nil, completionHandler: nil)
-            }
-            scheduled = true
-            progress = time / audioLength
-            if isPlaying || shouldPlay {
-                isPlaying = startEngine()
-                if isPlaying {
-                    playerNode1.play()
-                    playerNode2.play()
-                    startProgressTimer()
-                }
-            }
-        } else {
+        let clampedTime = min(max(0, time), audioLength)
+        guard clampedTime < audioLength else {
             stop()
+            return
+        }
+        progress = clampedTime / audioLength
+        if isPlaying || shouldPlay {
+            guard startEngine(), scheduleFiles(from: clampedTime) else {
+                isPlaying = false
+                return
+            }
+            playerNode1.play()
+            playerNode2.play()
+            startProgressTimer()
+            isPlaying = true
         }
     }
     
     private func startProgressTimer() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
-            if let lastRenderTime = self.playerNode1.lastRenderTime, let playerTime = self.playerNode1.playerTime(forNodeTime: lastRenderTime) {
-                let currentTime = Double(self.lastStartFramePosition + playerTime.sampleTime) / playerTime.sampleRate
-                self.progress = currentTime / self.audioLength
-                if currentTime > self.audioLength {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                        self.stop()
-                    }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, self.audioLength > 0 else { return }
+            if let lastRenderTime = self.timingNode.lastRenderTime,
+               let playerTime = self.timingNode.playerTime(forNodeTime: lastRenderTime),
+               playerTime.sampleRate > 0 {
+                let currentTime = self.lastStartTime + Double(playerTime.sampleTime) / playerTime.sampleRate
+                self.progress = min(max(0, currentTime / self.audioLength), 1.0)
+                if currentTime >= self.audioLength {
+                    self.stopProgressTimer()
+                    self.stop()
                 }
             }
         }
@@ -574,7 +609,13 @@ class AudioPlayerManager: ObservableObject {
     }
     
     func reset() {
+        measureTask?.cancel()
+        measureTask = nil
+        exportPanel?.cancel(nil)
+        exportPanel = nil
+        isExportPanelOpen = false
         stop()
+        engine.stop()
         playerNode1.reset()
         playerNode2.reset()
         audioFile1 = nil
@@ -587,7 +628,7 @@ class AudioPlayerManager: ObservableObject {
     /// gets its gain as well and the mix goes through the limiter, so the export has the balance the player plays.
     /// Quitting waits for it; the status item shows "Exporting" meanwhile.
     func export() {
-        guard let packageURL = packageURL, var info = info else { return }
+        guard !exporting, exportPanel == nil, let packageURL = packageURL, var info = info else { return }
         stop()
         info.sysVol = sysVol
         info.micVol = micVol
@@ -603,10 +644,13 @@ class AudioPlayerManager: ObservableObject {
         accessory.addSubview(checkBox)
         panel.accessoryView = accessory
         exportPanel = panel
+        isExportPanelOpen = true
         panel.nameFieldStringValue = packageURL.deletingPathExtension().appendingPathExtension(exportEnding).lastPathComponent
         exportFormatChanged(checkBox)
-        panel.begin { response in
+        panel.begin { [weak self] response in
+            guard let self else { return }
             self.exportPanel = nil
+            self.isExportPanelOpen = false
             // The panel has asked whether to replace a file of that name, and `allowedContentTypes` makes it the
             // name that is written
             guard response == .OK, let output = panel.url else { return }
@@ -652,35 +696,4 @@ extension UTType {
     /// The same package as QuickRecorder declares it. With QuickRecorder installed, LaunchServices gives a .qma
     /// that type, which Holdfast reads as its own.
     static let quickRecorderQma = UTType(importedAs: "com.lihaoyun6.QuickRecorder.qma", conformingTo: .package)
-}
-
-struct ActivityIndicator: View {
-    
-    @State var currentDegrees = 0.0
-    @State private var timer: Timer?
-    
-    let colorGradient = LinearGradient(gradient: Gradient(colors: [
-        .secondary, .secondary.opacity(0.75), .secondary.opacity(0.5), .secondary.opacity(0.2), .clear
-    ]), startPoint: .leading, endPoint: .trailing)
-    
-    var body: some View {
-        Circle()
-            .trim(from: 0.0, to: 0.85)
-            .stroke(colorGradient, style: StrokeStyle(lineWidth: 3))
-            .frame(width: 18, height: 18)
-            .rotationEffect(Angle(degrees: currentDegrees))
-            .onAppear {
-                timer?.invalidate()
-                timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
-                    withAnimation {
-                        self.currentDegrees += 10
-                    }
-                }
-            }
-            .onDisappear {
-                // The timer would go on firing for the rest of the app's life otherwise
-                timer?.invalidate()
-                timer = nil
-            }
-    }
 }

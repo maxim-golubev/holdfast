@@ -31,7 +31,8 @@ Holdfast/
   CaptureSource.swift       CaptureTarget, the SCContentFilter and SCStreamConfiguration for it, and the SCStream with
                             its three outputs, which hand every buffer on as a CaptureSample, plus the recording's
                             SystemAudioSource and CallAudioSource when a tap records the system audio; MicDevice and
-                            MicrophoneChoice, the microphone a recording asked for and the one it uses.
+                            MicrophoneChoice, the microphone a recording asked for and the one it uses;
+                            MicrophoneHeard, when the microphone output last delivered a buffer and sound.
   SystemAudioTap.swift      SystemAudioTap: one Core Audio process tap (of everything, or of the call process alone)
                             in a private aggregate device clocked as TapClock says (built-in output, no sub-device,
                             default output), with its IOProc;
@@ -66,7 +67,8 @@ Holdfast/
   RecordingRecovery.swift   At launch: every file an earlier run left under a temporary name, in the save folder or
                             a folder recorded to before, gets a name that says what it is, and a recording that opens
                             gets its mix.
-  MicDevices.swift          MicSelection (the chosen device) and MicDevices (follows device changes mid-recording).
+  MicDevices.swift          MicSelection (the chosen device), MicDevices (follows device changes mid-recording, and
+                            switches a Bluetooth microphone to its raw microphone) and RawMic (that device).
   StatusDisplay.swift       Pure table from the recorder's state to the status item's symbol, title and sentence.
   AppSettings.swift         Every setting, one line each, the only code that touches UserDefaults.
   ScreenContent.swift       Screens, windows and applications from ScreenCaptureKit, and the permission.
@@ -222,10 +224,49 @@ voice processing, and does not recover; ScreenCaptureKit's microphone output
 keeps delivering, on the same clock as the picture and system audio
 ([measured](validation.md#capture-methods-compared)).
 
+### The raw microphone
+
+macOS puts a noise suppression of its own on the input of AirPods (Core
+Audio's hosted DSP offload "airpods noise suppression") for every app that does
+not use voice processing, ScreenCaptureKit included. On the owner's AirPods Pro
+2 it cut quiet speech out of recordings. An app can leave it out for itself
+(`kAudioDevicePropertyDSPOffloadBypass`), but ScreenCaptureKit opens the
+microphone in another process, replayd. So a recording on a Bluetooth
+microphone captures it through a raw microphone (`RawMic`, in
+`MicDevices.swift`): a public aggregate device whose only sub-device is the
+microphone and whose description carries "dsp offload bypass override", a
+dictionary of the offloads to leave out, which Core Audio applies to every
+client of the device. It is public so that replayd sees it; other apps list it
+as "<microphone> (Holdfast)" while the recording runs.
+
+- The start is the same as without it: the stream starts on the microphone
+  itself, and `MicDevices.recordingStarted` switches it to the raw microphone
+  through `updateConfiguration`, serialized so concurrent device changes never
+  overlap. Only Apple/Beats Bluetooth microphones are wrapped. A switch the
+  stream refuses is undone and retried before falling back to the microphone
+  itself for that device in this recording (`rawMicFailedUIDs`, cleared if the
+  device disconnects and reconnects).
+- `MicDevices` checks it every 0.5 s (`RawMicCheck`, from the buffers
+  `CaptureSource.microphoneHeard` notes): no buffer for 3 s, or nothing but
+  exact zeros for 5 s, and the microphone itself is captured again, with the
+  suppression (`rawMicFailedUIDs`). Without the suppression a silent room is not
+  exact zeros. While the recording is paused or the underlying input device is
+  muted in Core Audio (`kAudioDevicePropertyMute`), the check pauses and resets
+  its baseline so muting does not discard the raw microphone.
+- A device change follows the microphone that should be used now; an Apple/Beats
+  Bluetooth one gets a raw microphone of its own, any other device is captured
+  as it is. Every raw microphone created for a recording is tracked and removed
+  once the stream no longer captures from it: after the next switch, after
+  `stopCapture` returns, or when the stream is released.
+- Core Audio keeps a public aggregate device, across restarts too, until it is
+  removed. Its UID carries the bundle identifier and the process: at launch
+  (only when no other copy runs) every raw microphone of Holdfast is removed,
+  at quit this process's own.
+
 `record()` runs off the main thread, because `startCapture` can block for
-seconds, and ends on the main thread with `enterRecording`. Known limit:
-nothing times the start out, so a `startCapture` that never returns leaves the
-recording in `starting` until the app is force quit.
+seconds, and ends on the main thread with `enterRecording`. `startCapture` is
+bounded by a 15-second timeout (`withTimeout`), after which the start is
+abandoned cleanly through `abandonStart` so the app never wedges in `starting`.
 
 ### System audio
 

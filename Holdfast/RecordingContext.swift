@@ -37,6 +37,8 @@ struct RecordingContext {
     let keepUnmixed: Bool
     /// Whether the mix brings system audio and microphone to the same loudness ("Level Voices")
     let levelVoices: Bool
+    /// Whether this recording captures HDR video (also used by Save Frame so changing the setting mid-recording does not mismatch)
+    let recordHDR: Bool
     let files: RecordingFiles
 
     subscript<T>(dynamicMember file: KeyPath<RecordingFiles, T>) -> T { files[keyPath: file] }
@@ -60,7 +62,7 @@ struct RecordingContext {
     /// was started is handed in: `recordMic` is whether it got a microphone, `saveDirectory` the folder
     /// `RecorderController.start` has checked, `tap` whether its system audio is to come from the process tap,
     /// `reserved` the names of the recordings that are not final yet (`RecordingFileStore.newBase`).
-    init(audioOnly: Bool, recordMic: Bool, fastStart: Bool, saveDirectory: String, tap: Bool = false, reserved: Set<String> = []) {
+    init(audioOnly: Bool, recordMic: Bool, fastStart: Bool, saveDirectory: String, tap: Bool = false, reserved: Set<String> = [], recordHDR: Bool = AppSettings.recordHDR) {
         let systemAudio = RecordingContext.wantsSystemAudio(audioOnly: audioOnly, fastStart: fastStart)
         let systemAudioBackup = systemAudio && tap
         let remuxAudio = AppSettings.remuxAudio
@@ -80,6 +82,7 @@ struct RecordingContext {
         self.audioQuality = AppSettings.audioQuality.rawValue
         self.keepUnmixed = AppSettings.keepUnmixed
         self.levelVoices = AppSettings.levelVoices
+        self.recordHDR = recordHDR
 
         files = RecordingFiles(base: RecordingFileStore(directory: saveDirectory).newBase(reserved: reserved), audioOnly: audioOnly,
                                recordMic: recordMic, systemAudio: systemAudio, remuxAudio: remuxAudio,

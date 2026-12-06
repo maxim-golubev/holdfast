@@ -13,7 +13,7 @@ import KeyboardShortcuts
 
 let mousePointer = NSWindow(contentRect: NSRect(x: -70, y: -70, width: 70, height: 70), styleMask: [.borderless], backing: .buffered, defer: false)
 let screenMagnifier = NSWindow(contentRect: NSRect(x: -402, y: -402, width: 402, height: 348), styleMask: [.borderless], backing: .buffered, defer: false)
-let countdownPanel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 120), styleMask: [.fullSizeContentView], backing: .buffered, defer: false)
+let countdownPanel = CountdownPanel(contentRect: NSRect(x: 0, y: 0, width: 120, height: 120), styleMask: [.fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
 
 @main
 struct HoldfastApp: App {
@@ -60,12 +60,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     
     private var isMagnifierCapturing = false
     private var pendingMagnifierEvent: NSEvent?
-    /// The monitor that drives the mouse highlight and the magnifier of a recording
+    /// The monitors that drive the mouse highlight and the magnifier of a recording
     private var recordingMouseMonitor: Any?
+    private var recordingMouseMonitorLocal: Any?
     /// The area selector's, which shows it again on the display the pointer moves to. One at most.
     private var areaSelectorMonitor: Any?
     private var tracksMouseForRecording = false
     private var mousePointerHost: NSHostingView<MousePointerView>?
+    private var screenMagnifierHost: NSHostingView<ScreenMagnifier>?
     /// SIGTERM (`kill`, `killall`, a forced shutdown) quits like Quit does, which closes a running recording first
     private var terminateSignal: DispatchSourceSignal?
     
@@ -75,7 +77,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             mousePointer.orderOut(nil)
             return
         }
-        let mouseLocation = event.locationInWindow
+        let mouseLocation = NSEvent.mouseLocation
         var windowFrame = mousePointer.frame
         windowFrame.origin = NSPoint(x: mouseLocation.x - windowFrame.width / 2, y: mouseLocation.y - windowFrame.height / 2)
         // One hosting view for the whole run, not a new one for every mouse event
@@ -96,13 +98,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // Captures are asynchronous: run one at a time and keep only the latest event that arrived meanwhile
         if isMagnifierCapturing { pendingMagnifierEvent = event; return }
         isMagnifierCapturing = true
-        let mouseLocation = event.locationInWindow
+        let mouseLocation = NSEvent.mouseLocation
         let origin = NSPoint(x: mouseLocation.x - screenMagnifier.frame.width / 2, y: mouseLocation.y - screenMagnifier.frame.height / 2)
         let rect = NSRect(x: mouseLocation.x - 67, y: mouseLocation.y - 58, width: 134, height: 116)
         NSImage.createScreenShot(of: rect) { [self] image in
             isMagnifierCapturing = false
             if let image, withRecorder({ $0.isMagnifierEnabled }) {
-                screenMagnifier.contentView = NSHostingView(rootView: ScreenMagnifier(screenShot: image))
+                if let host = screenMagnifierHost {
+                    host.rootView = ScreenMagnifier(screenShot: image)
+                    if screenMagnifier.contentView !== host { screenMagnifier.contentView = host }
+                } else {
+                    let host = NSHostingView(rootView: ScreenMagnifier(screenShot: image))
+                    screenMagnifierHost = host
+                    screenMagnifier.contentView = host
+                }
                 screenMagnifier.setFrameOrigin(origin)
                 screenMagnifier.orderFront(nil)
             }
@@ -131,16 +140,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func updateRecordingMouseMonitor() {
         let highlight = tracksMouseForRecording && AppSettings.highlightMouse
         let magnifier = tracksMouseForRecording && withRecorder({ $0.isMagnifierEnabled })
+        let mask: NSEvent.EventTypeMask = [.scrollWheel, .mouseMoved, .rightMouseUp, .rightMouseDown, .rightMouseDragged, .leftMouseUp, .leftMouseDown, .leftMouseDragged, .otherMouseUp, .otherMouseDown, .otherMouseDragged]
         if highlight || magnifier {
             if recordingMouseMonitor == nil {
-                recordingMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .mouseMoved, .rightMouseUp, .rightMouseDown, .rightMouseDragged, .leftMouseUp,  .leftMouseDown, .leftMouseDragged, .otherMouseUp, .otherMouseDown, .otherMouseDragged]) { [weak self] event in
+                recordingMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
                     self?.mousePointerReLocation(event: event)
                     self?.screenMagnifierReLocation(event: event)
                 }
             }
-        } else if let monitor = recordingMouseMonitor {
-            NSEvent.removeMonitor(monitor)
-            recordingMouseMonitor = nil
+            if recordingMouseMonitorLocal == nil {
+                recordingMouseMonitorLocal = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+                    self?.mousePointerReLocation(event: event)
+                    self?.screenMagnifierReLocation(event: event)
+                    return event
+                }
+            }
+        } else {
+            if let monitor = recordingMouseMonitor {
+                NSEvent.removeMonitor(monitor)
+                recordingMouseMonitor = nil
+            }
+            if let monitor = recordingMouseMonitorLocal {
+                NSEvent.removeMonitor(monitor)
+                recordingMouseMonitorLocal = nil
+            }
         }
         // No event may come any more to take them off the screen
         if !highlight { mousePointer.orderOut(nil) }
@@ -198,23 +221,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         // main-queue block, which is why every terminate of the app's own runs as a run loop block.
         // The log is written in the background: its last lines (where the recording was saved) must reach the file.
         // A process tap left by a recording that could not be stopped in time is torn down first; being private to
-        // the process, it would go with it anyway
+        // the process, it would go with it anyway. A raw microphone is public and would stay: this process's own go.
         defer {
             SystemAudioSource.stopAll()
+            let removed = RawMic.removeOwn()
+            if removed > 0 { RecLog.write("Microphone: removed \(removed) raw microphone(s) whose recording did not stop in time") }
             RecLog.flush()
         }
-        guard withRecorder({ $0.state != .idle }) else { return }
+        let needsWait: () -> Bool = {
+            withRecorder { $0.state != .idle || $0.recovery.isRunning || $0.exportsRunning > 0 }
+        }
+        guard needsWait() else { return }
         withRecorder { $0.stop() }
         let deadline = Date.now.addingTimeInterval(30)
-        while withRecorder({ $0.state != .idle }) && Date.now < deadline {
+        while needsWait() && Date.now < deadline {
             RunLoop.current.run(mode: .default, before: Date.now.addingTimeInterval(0.1))
         }
     }
     
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            openTrimmer(url, random: true)
-            closeMainWindow()
+            if url.pathExtension.lowercased() == RecordingFileStore.packageEnding {
+                NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+                    if let error {
+                        UserNotice.showAlertLater(title: "Recording Not Opened", message: String(format: "%@ could not be opened: %@", url.lastPathComponent, error.localizedDescription))
+                    }
+                }
+                closeMainWindow()
+            } else if TrimmerModel.canTrim(url) {
+                openTrimmer(url, random: true)
+                closeMainWindow()
+            } else {
+                UserNotice.showAlertLater(title: "File Not Supported", message: String(format: "%@ cannot be opened in Holdfast. Only MOV, MP4, and .qma files are supported.", url.lastPathComponent))
+            }
         }
     }
     
@@ -239,6 +278,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 _ = createAlert(title: "Holdfast Is Already Running", message: "Another copy of Holdfast is already open. This copy quits.", button1: "Quit").runInFront()
                 NSApp.terminate(nil)
             }
+        } else {
+            // Raw microphones are public devices that Core Audio keeps until they are removed: those a crash or a
+            // kill left. Not while another copy runs, whose recording may be capturing through one.
+            let removed = RawMic.removeLeftovers()
+            if removed > 0 { RecLog.write("Microphone: removed \(removed) raw microphone(s) left by an earlier run") }
         }
         
         // Whether the Mac encodes HEVC in hardware is asked once, here, not when the first recording starts
@@ -250,7 +294,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-            if let error = error { print("Notification authorization denied: \(error.localizedDescription)") }
+            if let error = error { RecLog.write("Notification authorization denied: \(error.localizedDescription)") }
         }
         
         // The windows that go with a recording or its start are on every Space, a full-screen app's included: an
@@ -272,7 +316,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         
         countdownPanel.title = "Countdown Panel"
         countdownPanel.identifier = .countdownPanel
-        countdownPanel.level = .floating
+        countdownPanel.level = .statusBar
         countdownPanel.isReleasedWhenClosed = false
         countdownPanel.isMovableByWindowBackground = false
         countdownPanel.backgroundColor = NSColor.clear
@@ -366,7 +410,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     func openMainPanel() {
         guard withRecorder({ !$0.hasStream }), !countdownPanel.isVisible else { return }
         if !NSApp.windows(.mainPanel).contains(where: { $0.isVisible }) { showMainPanel() }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 
     /// Holdfast opened again while it runs (from Finder, Spotlight, Launchpad) or a click on its Dock icon: the main
@@ -377,7 +421,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         guard withRecorder({ !$0.hasStream }), !countdownPanel.isVisible else { return false }
         let open = NSApp.windows.filter { $0.isVisible && $0.title != "Item-0" && !$0.title.isEmpty && !$0.title.lowercased().contains(".qma") }
         if open.isEmpty { showMainPanel() }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         return false
     }
     
@@ -396,11 +440,15 @@ func closeAreaOverlay() {
     for w in NSApp.windows(.areaOverlay) { w.close() }
 }
 
-/// Closes every window that has a title, except the status item's and the audio documents'. Windows that must
-/// survive this (the preview, alerts) have no title. The click-a-window picker ends with its windows.
+/// Closes Holdfast's selector and panel windows by identifier, leaving Settings, modal open/save panels,
+/// trimmers, audio players, alerts, and previews untouched. The click-a-window picker and countdown end with them.
 func closeAllWindow() {
-    WindowHighlighter.shared.stopMouseMonitor()
-    for w in NSApp.windows.filter({ $0.title != "Item-0" && $0.title != "" && !$0.title.lowercased().contains(".qma") }) { w.close() }
+    WindowHighlighter.shared.cancel()
+    AppDelegate.shared.stopAreaSelectorMonitor()
+    _ = AppDelegate.shared.cancelCountdown()
+    for w in NSApp.windows(.mainPanel, .screenSelector, .appSelector, .windowSelector, .areaSelector, .areaPanel, .areaOverlay, .screenCover, .countdownPanel) {
+        w.close()
+    }
 }
 
 /// A tip that is shown until "Don't Remind Me Again" is chosen. Return is OK: it shows the tip again next time.
@@ -444,7 +492,7 @@ extension NSAlert {
     /// `runModal` with the app activated first. Holdfast has no Dock icon unless it is asked for, so it is usually not
     /// the active app: its alert would open behind the app in front, unseen, and hold everything up meanwhile.
     func runInFront() -> NSApplication.ModalResponse {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         return runModal()
     }
 }
@@ -483,7 +531,7 @@ extension NSImage {
         conf.height = max(1, Int(visible.height * factor))
         conf.showsCursor = false
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: conf) { cgImage, error in
-            if let error = error { print("Screenshot failed: \(error.localizedDescription)") }
+            if let error = error { RecLog.write("Screenshot failed: \(error.localizedDescription)") }
             var image: NSImage?
             if let cgImage {
                 let part = NSImage(cgImage: cgImage, size: visible.size)

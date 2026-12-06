@@ -5,6 +5,7 @@
 
 import AVFoundation
 import ScreenCaptureKit
+import Synchronization
 
 /// What a recording captures, as `RecorderController.start` resolved it against the list of screens and windows
 struct CaptureTarget {
@@ -26,6 +27,25 @@ struct MicDevice: Equatable {
     /// `AVCaptureDevice.uniqueID`
     let id: String
     let name: String
+}
+
+/// When the stream's microphone output last delivered a buffer, and the last one with a sample other than zero, in
+/// uptime nanoseconds (0 for never): noted on the sample queue, read on the main thread to judge a raw microphone
+/// (`RawMicCheck`)
+final class MicrophoneHeard: Sendable {
+    private let buffer = Atomic<UInt64>(0)
+    private let sound = Atomic<UInt64>(0)
+
+    /// `peak` is the buffer's largest sample, 0 for exact zeros
+    func note(peak: Float) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        buffer.store(now, ordering: .relaxed)
+        if peak > 0 { sound.store(now, ordering: .relaxed) }
+    }
+
+    var latest: (buffer: UInt64, sound: UInt64) {
+        return (buffer.load(ordering: .relaxed), sound.load(ordering: .relaxed))
+    }
 }
 
 /// The microphone of a recording, decided when it starts (`prepareMicCapture`)
@@ -64,12 +84,27 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     let micSelectionName: String
     /// The device the microphone is being captured from. `MicDevices` changes it when the devices change.
     var micActiveDevice: MicDevice?
+    /// The raw microphone the stream captures `micActiveDevice` through, without macOS's noise suppression; nil while
+    /// it captures the device itself. `MicDevices` sets it; it is removed once the stream no longer captures from it.
+    var rawMic: RawMic?
+    /// Every raw microphone created for this recording that has not yet been removed (including one the stream is
+    /// still switching away from). `stop` and `releaseStream` destroy every remaining one so none can leak.
+    private(set) var liveRawMics = [RawMic]()
+    /// Device UIDs whose raw microphone has failed in this recording; cleared for a device when it disconnects so a
+    /// reconnect can try raw capture again.
+    var rawMicFailedUIDs = Set<String>()
+    /// Whether unavailability of `micSelection` has already been announced during this recording
+    var unavailableAnnounced = false
+    /// What the microphone output delivers, for `MicDevices` to judge the raw microphone by
+    let microphoneHeard = MicrophoneHeard()
 
     private var stream: SCStream?
     /// The system audio when a process tap records it, nil when the stream does (or nothing does)
     private var systemAudio: SystemAudioSource?
     /// The call tap beside it, nil without the tap
     private var callAudio: CallAudioSource?
+    /// Whether this recording captures system audio
+    private let recordsSystemAudio: Bool
     /// Whether the stream's system audio is the backup of the tap's (`CaptureSample.Kind.backupAudio`)
     private let streamAudioIsBackup: Bool
     private let queue: DispatchQueue
@@ -87,6 +122,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         self.configuration = configuration
         self.systemAudio = systemAudio
         self.callAudio = callAudio
+        self.recordsSystemAudio = recording.systemAudio
         self.streamAudioIsBackup = recording.systemAudioBackup
         self.recordsMic = recording.recordMic
         self.micSelection = microphone?.selection ?? "default"
@@ -99,6 +135,19 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         stream = SCStream(filter: filter, configuration: configuration, delegate: self)
     }
 
+    /// Records a newly created `RawMic` so `stop` / `releaseStream` always destroy it even if a switch is in flight
+    func trackRawMic(_ raw: RawMic) {
+        if !liveRawMics.contains(where: { $0 === raw }) {
+            liveRawMics.append(raw)
+        }
+    }
+
+    /// Destroys `raw` and drops it from `liveRawMics` once the stream no longer uses it
+    func removeRawMic(_ raw: RawMic) {
+        liveRawMics.removeAll(where: { $0 === raw })
+        raw.remove()
+    }
+
     // MARK: - What is captured
 
     /// The content filter for `target`. Throws when what was selected is not there. Main thread.
@@ -106,13 +155,12 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     /// The filters list windows of `content`, which was fetched before the start. "Leave Holdfast's Own Windows
     /// Out" therefore leaves out the app, not a list of its windows: a window it opens during the recording (an
     /// alert, a player) is left out too. Of an app that is excluded or not included, a window listed as an exception
-    /// is shown, which is how the cursor highlight and the magnifier stay in the picture.
-    static func filter(for target: inout CaptureTarget, content: SCShareableContent) throws -> SCContentFilter {
+    /// is shown, which is how the cursor highlight and the magnifier (`includedOwnWindowNumbers`) stay in the picture.
+    static func filter(for target: inout CaptureTarget, content: SCShareableContent, includedOwnWindowNumbers: [Int] = []) throws -> SCContentFilter {
         let screen = target.display
         let ownApp = content.applications.first(where: { $0.bundleIdentifier == Bundle.main.bundleIdentifier })
-        // Holdfast's windows that are drawn to be recorded, by window number: no title is needed
-        let highlightWindow = content.windows.filter({ Int($0.windowID) == mousePointer.windowNumber })
-        let magnifierWindow = content.windows.filter({ Int($0.windowID) == screenMagnifier.windowNumber })
+        // Holdfast's windows that are drawn to be recorded (cursor highlight, magnifier), by window number
+        let ownRecordingWindows = includedOwnWindowNumbers.isEmpty ? [] : content.windows.filter { includedOwnWindowNumbers.contains(Int($0.windowID)) }
         let dockApp = content.applications.first(where: { $0.bundleIdentifier.description == "com.apple.dock" })
         let wallpaper = content.windows.filter({
             guard let title = $0.title else { return false }
@@ -134,7 +182,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         case .window, .windows:
             guard var included = target.windows else { throw RecordingError("There is nothing to record.") }
             if included.count > 1 {
-                if AppSettings.highlightMouse { included += highlightWindow }
+                included += ownRecordingWindows
                 if dockApp != nil { included += wallpaper }
                 let filter = SCContentFilter(display: screen, including: included)
                 filter.includeMenuBar = AppSettings.includeMenuBar
@@ -151,7 +199,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
             if AppSettings.hideCCenter { excluded += controlCenterApps }
             if AppSettings.hideSelf, let ownApp = ownApp {
                 excluded.append(ownApp)
-                except += highlightWindow + magnifierWindow
+                except += ownRecordingWindows
             }
             // Exceptions of an app that is not excluded are hidden. Of an excluded Finder they would be shown,
             // and its desktop files are left out with it.
@@ -169,7 +217,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
             var except = [SCWindow]()
             if AppSettings.hideSelf {
                 // Holdfast is not included: exceptions of an app that is not included are shown
-                except += highlightWindow + magnifierWindow
+                except += ownRecordingWindows
             } else if let ownApp = ownApp, !included.contains(ownApp) {
                 included.append(ownApp)
             }
@@ -246,7 +294,7 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
     func addOutputs() throws {
         guard let stream = stream else { return }
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+        if recordsSystemAudio { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         if recordsMic { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
     }
 
@@ -255,9 +303,9 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         try await stream.startCapture()
     }
 
-    /// `done` is called, on any thread, when the taps and the stream have stopped delivering buffers. The tap stops
-    /// first, then the call tap, then the stream; all are given up here. The writer's inputs are finished only
-    /// after `done`.
+    /// `done` is called, on any thread, when the taps and the stream have stopped delivering buffers. The taps and
+    /// stream stop concurrently so a stalled Core Audio tap cannot block `SCStream.stopCapture`, and every tracked
+    /// raw microphone is removed once the stream stops (or immediately if the stream is already gone).
     func stop(_ done: @escaping (Error?) -> Void) {
         let stream = self.stream
         self.stream = nil
@@ -265,20 +313,45 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         self.systemAudio = nil
         let callAudio = self.callAudio
         self.callAudio = nil
-        func stopStream() {
-            guard let stream = stream else { return done(nil) }
+        self.rawMic = nil
+        let rawMics = self.liveRawMics
+        self.liveRawMics = []
+        MicDevices.stopWatching(for: self)
+
+        let group = DispatchGroup()
+        let errorLock = NSLock()
+        var streamError: Error?
+
+        if let tap = systemAudio {
+            group.enter()
+            tap.stop { group.leave() }
+        }
+        if let callAudio {
+            group.enter()
+            callAudio.stop { group.leave() }
+        }
+        if let stream {
+            group.enter()
             stream.stopCapture { error in
-                done(error)
+                rawMics.forEach { $0.remove() }
+                if let error {
+                    errorLock.lock()
+                    streamError = error
+                    errorLock.unlock()
+                }
+                group.leave()
                 // The stream lives until it has stopped
                 withExtendedLifetime(stream) {}
             }
+        } else {
+            rawMics.forEach { $0.remove() }
         }
-        func stopCallTap() {
-            guard let callAudio else { return stopStream() }
-            callAudio.stop { stopStream() }
+        group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+            errorLock.lock()
+            let error = streamError
+            errorLock.unlock()
+            done(error)
         }
-        guard let tap = systemAudio else { return stopCallTap() }
-        tap.stop { stopCallTap() }
     }
 
     func rebuildDeafTap() {
@@ -297,11 +370,18 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
         systemAudio = nil
         callAudio?.stop()
         callAudio = nil
+        rawMic = nil
+        let rawMics = liveRawMics
+        liveRawMics = []
+        MicDevices.stopWatching(for: self)
+        rawMics.forEach { $0.remove() }
     }
 
     /// Tells the stream about a change made to `configuration`, which is how the microphone device is switched
     func applyConfiguration(_ done: @escaping (Error?) -> Void) {
-        guard let stream = stream else { return done(nil) }
+        guard let stream = stream else {
+            return done(RecordingError("The screen capture stream is no longer active."))
+        }
         stream.updateConfiguration(configuration, completionHandler: done)
     }
 
@@ -322,12 +402,12 @@ final class CaptureSource: NSObject, SCStreamDelegate, SCStreamOutput, Recording
             kind = streamAudioIsBackup ? .backupAudio : .audio
         case .microphone:
             kind = .microphone
-            // Microphone timestamps are expected on the stream's clock like the other outputs. Should they ever not be,
-            // the arrival time is used, so the microphone still lands on the recording's timeline instead of being dropped.
-            let now = (stream.synchronizationClock ?? CMClockGetHostTimeClock()).time
-            if !pts.isValid || abs(CMTimeGetSeconds(CMTimeSubtract(now, pts))) > 5 {
+            microphoneHeard.note(peak: MovieWriter.peak(of: sampleBuffer))
+            // Rescue only missing/non-numeric timestamps; ArrivalCheck (MovieWriter) and LateRun (MicConverter)
+            // handle valid timestamps ahead or behind arrival so a draining backlog is dropped instead of spliced live.
+            if !pts.isNumeric {
                 let duration = sampleBuffer.duration
-                pts = duration.isValid ? CMTimeSubtract(now, duration) : now
+                pts = duration.isNumeric && duration > .zero ? CMTimeSubtract(arrival, duration) : arrival
             }
         @unknown default:
             // An output type this version does not know is not recorded

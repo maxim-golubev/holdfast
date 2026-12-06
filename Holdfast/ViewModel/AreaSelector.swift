@@ -47,7 +47,7 @@ struct AreaSizeFields: View {
                         .focused($focusedField, equals: .width)
                         .onChange(of: areaWidth) { _, newValue in
                             if !isResizing {
-                                areaWidth = min(max(newValue, 1), screen.width)
+                                areaWidth = min(max(newValue, Int(ScreenshotOverlayView.minimumSide)), screen.width)
                                 resize()
                             }
                         }
@@ -57,7 +57,7 @@ struct AreaSizeFields: View {
                         .focused($focusedField, equals: .height)
                         .onChange(of: areaHeight) { _, newValue in
                             if !isResizing {
-                                areaHeight = min(max(newValue, 1), screen.height)
+                                areaHeight = min(max(newValue, Int(ScreenshotOverlayView.minimumSide)), screen.height)
                                 resize()
                             }
                         }
@@ -73,10 +73,14 @@ struct AreaSizeFields: View {
         }.onAppear{ focusedField = .width }
     }
     
-    /// Draws the area again at the typed size. Only the selector's drawing goes: Settings or a trimmer stay.
+    /// Resizes the active area in place on `screen`, preserving its position; recreates the overlay if none is open.
     func resize() {
-        for w in NSApp.windows(.areaSelector) { w.close() }
-        AppDelegate.shared.showAreaSelector(size: NSSize(width: areaWidth, height: areaHeight), noPanel: true)
+        let newSize = NSSize(width: areaWidth, height: areaHeight)
+        if let overlay = NSApp.windows(.areaSelector).compactMap({ $0.contentView as? ScreenshotOverlayView }).first {
+            overlay.resizeInPlace(to: newSize)
+        } else {
+            AppDelegate.shared.showAreaSelector(size: newSize, display: screen, noPanel: true)
+        }
     }
 }
 
@@ -135,12 +139,14 @@ struct AreaSelector: View {
         .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
         .focusable(false)
         .background(WindowAccessor(onWindowOpen: { w in nsWindow = w }, onWindowClose: {
+            nsWindow = nil
+            isResizing = false
             DispatchQueue.main.async {
                 // Another panel is up: the selector was opened again or moved to another display. Whatever opened
                 // it closed this one's overlay itself; the overlay there now is the new one's, and the monitors
                 // go on serving it.
                 guard !NSApp.windows(.areaPanel).contains(where: { $0.isVisible }) else { return }
-                for w in NSApp.windows(.areaSelector) where w.frame == screen.nsScreen?.frame { w.close() }
+                for w in NSApp.windows(.areaSelector) { w.close() }
                 if let monitor = keyMonitor {
                     NSEvent.removeMonitor(monitor)
                     keyMonitor = nil
@@ -151,6 +157,7 @@ struct AreaSelector: View {
     }
     
     func startRecording() {
+        guard withRecorder({ $0.canStart() }) else { return }
         guard let area = ScreenContent.screenArea, area.width >= 1, area.height >= 1 else {
             UserNotice.showAlertLater(title: "Failed to Record", message: "Select an area to record first.")
             return
@@ -178,7 +185,7 @@ class ScreenshotOverlayView: NSView {
         }
     }
     var initialLocation: NSPoint?
-    var dragIng: Bool = false
+    var isDragging: Bool = false
     var activeHandle: ResizeHandle = .none
     var lastMouseLocation: NSPoint?
     /// The area when the button went down, which a press that draws no area of its own keeps
@@ -186,8 +193,9 @@ class ScreenshotOverlayView: NSView {
     var size: NSSize
     var force: Bool
 
-    /// The smallest side of an area, whether resized with the handles or drawn
-    let minimumSide: CGFloat = 20
+    /// The smallest side of an area, whether resized with the handles, typed, or drawn
+    static let minimumSide: CGFloat = 20
+    private var minimumSide: CGFloat { Self.minimumSide }
     let controlPointSize: CGFloat = 10.0
     let controlPointColor: NSColor = NSColor.systemYellow
 
@@ -204,6 +212,26 @@ class ScreenshotOverlayView: NSView {
 
     required init?(coder: NSCoder) {
         return nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            isResizing = false
+            isDragging = false
+            activeHandle = .none
+        }
+    }
+
+    func resizeInPlace(to newSize: NSSize) {
+        let clampedWidth = min(max(minimumSide, newSize.width), bounds.width)
+        let clampedHeight = min(max(minimumSide, newSize.height), bounds.height)
+        var rect = selectionRect ?? NSRect(x: (bounds.width - clampedWidth) / 2, y: (bounds.height - clampedHeight) / 2, width: clampedWidth, height: clampedHeight)
+        rect.size = NSSize(width: clampedWidth, height: clampedHeight)
+        rect.origin.x = min(max(0, rect.origin.x), max(0, bounds.width - rect.width))
+        rect.origin.y = min(max(0, rect.origin.y), max(0, bounds.height - rect.height))
+        selectionRect = rect
+        ScreenContent.screenArea = rect
     }
 
     override func viewDidMoveToWindow() {
@@ -323,7 +351,7 @@ class ScreenshotOverlayView: NSView {
         lastMouseLocation = location
         selectionAtPress = selectionRect
         activeHandle = handleForPoint(location)
-        if let rect = selectionRect, NSPointInRect(location, rect) { dragIng = true }
+        if let rect = selectionRect, NSPointInRect(location, rect) { isDragging = true }
         isResizing = true
     }
 
@@ -378,7 +406,7 @@ class ScreenshotOverlayView: NSView {
                 AppSettings.areaHeight = Int(selection.height)
             }
         } else {
-            if dragIng {
+            if isDragging {
                 // How far the pointer moved
                 let deltaX = currentLocation.x - initialLocation.x
                 let deltaY = currentLocation.y - initialLocation.y
@@ -407,7 +435,7 @@ class ScreenshotOverlayView: NSView {
     override func mouseUp(with event: NSEvent) {
         initialLocation = nil
         activeHandle = .none
-        dragIng = false
+        isDragging = false
         isResizing = false
         // A press that barely moved draws an area too small to record, or none: the one from before stays
         if let rect = selectionRect, rect.width < minimumSide || rect.height < minimumSide, let before = selectionAtPress {
@@ -425,6 +453,10 @@ class ScreenshotOverlayView: NSView {
 /// so Esc (the selector's key monitor) and typing reach it while another app is in front.
 final class AreaPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override func close() {
+        super.close()
+        contentView = nil
+    }
 }
 
 class ScreenshotWindow: NSPanel {
@@ -448,9 +480,20 @@ class ScreenshotWindow: NSPanel {
         return nil
     }
 
-    /// Esc closes the selector on whichever display it is by now, not only the window that was first shown
+    override func close() {
+        super.close()
+        contentView = nil
+    }
+
+    /// Esc closes the selector only when the selector itself has focus (not a sheet, popover, or another window)
     private static func escape(_ event: NSEvent) -> NSEvent? {
         guard event.keyCode == 53 && !event.isARepeat else { return event }
+        guard let key = NSApp.keyWindow,
+              key.identifier == .areaPanel || key.identifier == .areaSelector,
+              key.attachedSheet == nil,
+              !(key.childWindows?.contains(where: { $0.isVisible }) ?? false)
+        else { return event }
+        isResizing = false
         for w in NSApp.windows(.areaSelector, .areaPanel) { w.close() }
         AppDelegate.shared.stopAreaSelectorMonitor()
         if let monitor = keyMonitor {

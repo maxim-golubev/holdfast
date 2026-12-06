@@ -159,6 +159,15 @@ disconnected, the system input changed, the chosen device gone or back), the
 recording switches to the device that should be used now and goes on. A switch
 macOS refuses is tried again three times, two seconds apart.
 
+macOS filters the microphone of AirPods with a noise suppression of its own,
+which can cut quiet words out. A recording on an Apple or Beats Bluetooth
+microphone records it without that filter: right after the start it switches to
+a device of Holdfast's own around the microphone, which other apps list as
+"<your microphone> (Holdfast)" while the recording runs and which is removed
+when it stops. Should that device stop delivering sound while unmuted and
+unpaused, the recording goes back to the microphone itself, with the filter,
+and the log says so.
+
 ## Stopping
 
 **Stop Recording** in the menu, the **Stop Recording** shortcut, `stop
@@ -478,9 +487,6 @@ After a meeting, that summary says whether anything went missing.
   recording resumes.
 - In a sound-only recording, the system audio file, and a FLAC or Opus
   microphone file, are not written in fragments and do not survive a crash.
-- If macOS never answers the start of a capture, the item stays at
-  **Starting**: a stop is remembered, quitting waits, and only Force Quit ends
-  it.
 - With QuickRecorder installed too, Finder may open `.qma` packages in it.
   Holdfast opens them as well: choose Holdfast under **Get Info → Open with**
   and click **Change All**.

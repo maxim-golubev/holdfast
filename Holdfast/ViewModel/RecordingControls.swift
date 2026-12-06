@@ -173,6 +173,9 @@ struct HDRToggle: View {
     var body: some View {
         Toggle(isOn: $recordHDR) { ControlLabel("Record HDR", "sparkles.square.filled.on.square") }
             .help("Record in HDR. Always uses H.265 and doubles the bitrate.")
+            .onChange(of: recordHDR) { _, hdr in
+                if hdr && AppSettings.withAlpha { AppSettings.withAlpha = false }
+            }
     }
 }
 

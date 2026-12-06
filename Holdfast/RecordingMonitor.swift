@@ -26,7 +26,7 @@ import AVFoundation
 /// nothing else would say so. With no call on there is nothing of that kind to lose, and with the call tap
 /// delivering the call is being recorded.
 /// Everything here is only used on the sample queue; the methods the session calls and the timer trap elsewhere.
-final class RecordingMonitor {
+final class RecordingMonitor: @unchecked Sendable {
     static let interval: Double = 0.5
     /// How long a source may deliver nothing before its track is continued without it. The tracks are filled up to
     /// this far behind the present, so that a buffer which is merely late still fits.
@@ -82,6 +82,8 @@ final class RecordingMonitor {
     private var lastTick: UInt64 = 0
     /// When the monitor was started, which is when the capture began to run
     private var started: UInt64 = 0
+    /// Uptime when a pause was first observed, so pre-session paused time is not counted toward start timeout
+    private var pausedAt: UInt64?
     private var startProblem: Problem?
     private var skippedLateTick = false
     /// A resumed recording continues at the first buffer that arrives. Only when none has arrived a whole tick later
@@ -142,6 +144,7 @@ final class RecordingMonitor {
         writer = nil
         lastTick = 0
         started = 0
+        pausedAt = nil
         startProblem = nil
         skippedLateTick = false
         resumeWaited = false
@@ -205,7 +208,15 @@ final class RecordingMonitor {
         let zeroSeconds = RecordingMonitor.zeroSeconds
         let sinceLastTick = lastTick == 0 ? 0 : Double(uptime &- lastTick) / 1_000_000_000
         lastTick = uptime
-        guard let writer = writer, writer.isCapturing, !writer.isPaused else { return }
+        guard let writer = writer, writer.isCapturing else { return }
+        if writer.isPaused {
+            if pausedAt == nil { pausedAt = uptime }
+            return
+        }
+        if let pausedAt {
+            self.pausedAt = nil
+            if started != 0 && uptime > pausedAt { started &+= uptime - pausedAt }
+        }
         let recording = writer.recording
         // A title for the notifications, a sentence for the status line
         let startTitle = "Nothing Is Being Recorded Yet"

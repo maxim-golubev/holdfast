@@ -120,6 +120,7 @@ struct CountdownView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .keyboardShortcut(.cancelAction)
             .help("Cancel the recording that is about to start")
         }
         .foregroundStyle(.white)
@@ -157,7 +158,7 @@ extension AppDelegate {
     /// runs does nothing. Recordings that are still being saved hold up no start.
     func startIfAllowed(_ action: (AppDelegate) -> Void) {
         guard withRecorder({ $0.canStart() }) else { return }
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         action(self)
     }
 
@@ -165,26 +166,29 @@ extension AppDelegate {
         closeMainWindow()
         startWithFreshContent { [self] _ in
             // The display is only where the countdown is shown and what the stream is attached to
-            guard let display = ScreenContent.getSCDisplayWithMouse() else {
+            guard let display = ScreenContent.getSCDisplayWithMouse() ?? ScreenContent.availableContent?.displays.first else {
                 UserNotice.showAlertLater(title: "Failed to Record", message: "No display to record was found.")
                 return
             }
             // As every other start: no selector outlives it, whose own Start would be refused while this one records
             closeAllWindow()
             createCountdownPanel(screen: display) {
-                withRecorder { $0.start(type: .systemaudio, display: ScreenContent.getSCDisplayWithMouse(), windows: nil, applications: nil) }
+                withRecorder { $0.start(type: .systemaudio, display: display, windows: nil, applications: nil) }
             }
         }
     }
 
     func chooseScreen() {
         closeMainWindow()
-        createNewWindow(view: ScreenSelector(), title: "Screen Selector")
+        createNewWindow(view: ScreenSelector(), title: "Screen Selector", identifier: .screenSelector)
     }
 
     func chooseArea() {
         closeMainWindow()
-        ScreenContent.updateAvailableContent { [self] in showAreaSelectorFollowingPointer() }
+        ScreenContent.updateAvailableContent { [self] in
+            guard withRecorder({ $0.canStart() }) else { return }
+            showAreaSelectorFollowingPointer()
+        }
     }
 
     func chooseApplication() {
@@ -197,9 +201,10 @@ extension AppDelegate {
         createNewWindow(view: WinSelector(), title: "Window Selector", identifier: .windowSelector)
     }
 
-    /// The main panel, centred on its screen and as large as its content
+    /// The main panel, centred on the screen with the mouse and sized to its content
     func showMainPanel() {
         let content = NSHostingView(rootView: ContentView())
+        content.sizingOptions = [.intrinsicContentSize]
         let mainPanel = MainPanel(contentRect: NSRect(origin: .zero, size: content.fittingSize), styleMask: [.fullSizeContentView, .nonactivatingPanel], backing: .buffered, defer: false)
         mainPanel.contentView = content
         mainPanel.title = "Holdfast"
@@ -212,9 +217,11 @@ extension AppDelegate {
         mainPanel.isMovableByWindowBackground = true
         // Also over a full-screen app, where the hotkey and the menus may open it
         mainPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        mainPanel.center()
-        if let screen = mainPanel.screen {
-            mainPanel.setFrameOrigin(NSPoint(x: screen.frame.midX - mainPanel.frame.width / 2, y: screen.frame.midY - mainPanel.frame.height / 2))
+        if let screen = ScreenContent.getScreenWithMouse() ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            mainPanel.setFrameOrigin(NSPoint(x: visible.midX - mainPanel.frame.width / 2, y: visible.midY - mainPanel.frame.height / 2))
+        } else {
+            mainPanel.center()
         }
         mainPanel.makeKeyAndOrderFront(self)
     }
@@ -222,15 +229,15 @@ extension AppDelegate {
     /// Opens the window of the Settings scene with SwiftUI's own action. The action has no state, so the one of
     /// an empty environment is the one a view would get, and AppKit code (the status item's menu) can call it too.
     func openSettings() {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         EnvironmentValues().openSettings()
     }
 
-    /// False, with nothing shown, when the display under the pointer is not among those known (the list could not
+    /// False, with nothing shown, when the target display is not among those known (the list could not
     /// be fetched, or the display was connected since)
     @discardableResult
-    func showAreaSelector(size: NSSize, noPanel: Bool = false) -> Bool {
-        guard let scDisplay = ScreenContent.getSCDisplayWithMouse(), let screen = scDisplay.nsScreen else { return false }
+    func showAreaSelector(size: NSSize, display: SCDisplay? = nil, noPanel: Bool = false) -> Bool {
+        guard let scDisplay = display ?? ScreenContent.getSCDisplayWithMouse(), let screen = scDisplay.nsScreen else { return false }
         let screenshotWindow = ScreenshotWindow(contentRect: screen.frame, backing: .buffered, defer: false, size: size, force: noPanel)
         screenshotWindow.title = "Area Selector"
         screenshotWindow.identifier = .areaSelector
@@ -275,7 +282,7 @@ extension AppDelegate {
         window.isReleasedWhenClosed = false
         // The area is recorded whatever Space its display shows
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.title = "Area Overlayer"
+        window.title = "Area Overlay"
         window.identifier = .areaOverlay
         window.backgroundColor = NSColor.clear
         window.contentView = NSHostingView(rootView: DashWindow())
@@ -318,13 +325,20 @@ extension AppDelegate {
     /// cover each other exactly.
     @discardableResult
     func createNewWindow(view: some View, title: String, identifier: NSUserInterfaceItemIdentifier? = nil, size: NSSize? = nil, random: Bool = false, only: Bool = true) -> NSWindow? {
-        guard let screen = ScreenContent.getScreenWithMouse() else { return nil }
+        guard let screen = ScreenContent.getScreenWithMouse() ?? NSScreen.main else { return nil }
         if only { closeAllWindow() }
         let contentView = NSHostingView(rootView: view)
         let size = size ?? contentView.fittingSize
-        let shift = random ? CGFloat(Int.random(in: -200...200)) : 0
-        let origin = NSPoint(x: screen.visibleFrame.midX - size.width / 2 + shift, y: screen.visibleFrame.midY - size.height / 2 + shift)
-        let window = NSWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        let visible = screen.visibleFrame
+        let shiftX = random ? CGFloat(Int.random(in: -200...200)) : 0
+        let shiftY = random ? CGFloat(Int.random(in: -200...200)) : 0
+        let maxX = max(visible.minX, visible.maxX - size.width)
+        let maxY = max(visible.minY, visible.maxY - size.height)
+        let origin = NSPoint(
+            x: min(max(visible.midX - size.width / 2 + shiftX, visible.minX), maxX),
+            y: min(max(visible.midY - size.height / 2 + shiftY, visible.minY), maxY)
+        )
+        let window = ClosingWindow(contentRect: NSRect(origin: origin, size: size), styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = title
         window.identifier = identifier
         window.contentView = contentView
@@ -334,7 +348,7 @@ extension AppDelegate {
         window.isReleasedWhenClosed = false
         // Without a Dock icon the app is often not active (the trimmer after a recording, a script command): the
         // window must come to the front and take the keyboard
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         window.makeKeyAndOrderFront(self)
         window.orderFrontRegardless()
         return window
@@ -347,7 +361,7 @@ extension AppDelegate {
         let file = url.standardizedFileURL
         if let open = NSApp.windows(.trimmer).first(where: { ($0.isVisible || $0.isMiniaturized) && $0.representedURL?.standardizedFileURL == file }) {
             if open.isMiniaturized { open.deminiaturize(self) }
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             open.makeKeyAndOrderFront(self)
             open.orderFrontRegardless()
             return
@@ -357,10 +371,32 @@ extension AppDelegate {
     }
 }
 
+/// A window that drops its SwiftUI hosting view on close so its view model is freed immediately
+final class ClosingWindow: NSWindow {
+    override func close() {
+        super.close()
+        contentView = nil
+    }
+}
+
 /// The main panel closes with Esc and takes the keyboard although it does not activate the app
 final class MainPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
         close()
+    }
+    override var canBecomeKey: Bool {
+        return true
+    }
+    override func close() {
+        super.close()
+        contentView = nil
+    }
+}
+
+/// The countdown panel floats over full-screen apps and cancels on Esc
+final class CountdownPanel: NSPanel {
+    override func cancelOperation(_ sender: Any?) {
+        AppDelegate.shared.cancelCountdown()
     }
     override var canBecomeKey: Bool {
         return true

@@ -93,7 +93,7 @@ sat half a pixel below the digits.
 
 ## Tests
 
-`Tools/test.sh` runs 238 tests in about four minutes (250 s measured), without the
+`Tools/test.sh` runs 271 tests in about four minutes (250 s measured), without the
 app, a screen or a microphone. They compile the pipeline's own sources; the writer,
 converter, mixer and recovery tests write real files with AVFoundation from
 synthetic buffers and read them back.
@@ -115,6 +115,7 @@ synthetic buffers and read them back.
 | Package | 1 | `.qma` info files of earlier versions |
 | Timestamps and length | 13 | The timeline never past the present: a buffer of the stream's audio stamped 1100 s in the future near the end of a call recorded at its arrival time, a tap buffer its device stamped 1100 s ahead recorded like the others (its source hands it on ending when it arrived), a frame and an audio buffer stamped 12 s ahead as a call connects (no video hole, no fill past the present, the microphone not shifted), a microphone stamped 400 s before its arrival, a microphone backlog 40 s old left to the converter, audio of unknown arrival in the future left out and such a frame written at the present, fills and repeats cut off a second after the present, the stop's padding up to the video's end (sound only: the present), a mix whose audio is over 2 s longer or shorter than its video rejected and the recording kept unmixed |
 | System audio tap | 22 | Build and teardown order against fake Core Audio calls with each clock (built-in output, no sub-device, default output) and the order of constructions, cleanup after each failed step, the IOProc's stream usage (only the tap's stream), the IOProc's copy (interleaved, non-interleaved, behind other input streams, turned-off streams, malformed lists), nothing handed on once the rate changes or the clock device goes away, the IOProc called with the device's time stamp 12 s and 5 s ahead, 10 s and 1100 s behind and invalid (the buffer ends at the host time of the call each time), conversion and resampling to 48 kHz stereo, the choice between the tap with its backup and screen capture alone, with its notice and warning; the repair: a tap that hands on nothing rebuilt at once and the next construction after two failures, around and around, the waits (at once, then 0.5 s doubling to 2 s), the source as the app builds it (its stall limit of 1 s and check every 0.25 s: the second tap between 1 and 1.6 s), every listener removed as the one installed, a tap that cannot be built at the start built in the background, a rate change, nothing of an old tap after the new one, the real tap on fake hardware falling back from the built-in output to no sub-device to the default output, and a tap whose IOProc is never called; a sound-only file written from the tap's buffers; the failure injection of a device test in the source: a dead span in which every tap is held back and rebuilt as a dead one is (the same construction once more, then the next) until the span ends and the newest tap stays, a zeros span in which every buffer handed on is zeros, in the tap's own format and a converted one, and nowhere else, and a source without an injection untouched |
+| Raw microphone | 2 | The rule that gives a raw microphone up for the microphone itself: kept for an hour of sound, through 3 s without a buffer and 5 s of zeros after the switch (the Bluetooth link coming up), and whatever the microphone itself delivered before the switch; given up after more than 3 s without a buffer, at the start or after ten minutes, and after more than 5 s of nothing but zeros since the switch or since the last sound; its log lines |
 | Failure injection for device tests | 4 | The two environment variables: unset, nothing happens to any buffer and nothing is logged; a span is two numbers of seconds, the second the greater, and nineteen other values are ignored with a log line each, one malformed leaving the other in force; a buffer is held back or zeroed from the span's first second up to its last; both spans together, and dead where they overlap |
 | Backup of the system audio | 12 | The tap's spans and the choice of source stretch by stretch; four titled tracks (the call tap's with its tone where it delivered and silence elsewhere) and both taps' spans through the real writer; today's meeting (the tap dead from 27 s to 28 s): the mix holds the backup exactly there and the tap elsewhere, the switches within 0.02 s; a tap dead from the start; FaceTime (backup silent) the tap's, both alive the tap's alone at its level, both dead silence; the check rejecting a mix without the system audio or with it twice; the microphone kept apart; a sound-only recording started by the backup and merged; a killed recording recovered with its spans; the report about a kept three-track recording (tap, backup, call tap) naming those tracks and no microphone |
 | Alignment | 8 | The place of one piece of sound in another to the sample, none for a steady tone or past 250 ms; what the windows say together; the tap moved onto the backup's timeline in the mix, with tracks that begin as in a real recording; a call of three minutes in an hour's recording measured from 16 windows spread over the call (over the hour: two at most, not measured), one of five seconds from three |
@@ -125,6 +126,16 @@ synthetic buffers and read them back.
 
 Set in code and covered where a test can reach them, but not yet seen in a real
 recording:
+
+- The raw microphone: that replayd captures it, that Core Audio leaves the
+  noise suppression out for it ("Aggregate device description overrides
+  kAudioDevicePropertyDSPOffloadBypass" in coreaudiod's log), how long the
+  switch to it takes at the start, and what it does when a call app takes the
+  AirPods or they disconnect. Checked so far, without opening a microphone
+  (2026-10-15): such a device is seen by other processes, outlives the process
+  that made it, is written to `/Library/Preferences/Audio` until it is removed,
+  does not become the default input, and keeps the override in its
+  composition. The rule that gives it up is covered by tests.
 
 - The warning panel over a full-screen meeting.
 - Level Voices on a real call: what real voices measure and how the leveled

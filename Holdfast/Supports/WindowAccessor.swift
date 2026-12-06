@@ -16,10 +16,10 @@ struct WindowAccessor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
+        let coordinator = context.coordinator
         DispatchQueue.main.async {
             if let window = view.window {
-                window.delegate = context.coordinator
-                context.coordinator.window = window
+                coordinator.attach(to: window)
                 self.onWindowOpen?(window)
             } else {
                 self.onWindowOpen?(nil)
@@ -28,7 +28,11 @@ struct WindowAccessor: NSViewRepresentable {
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onWindowActive = onWindowActive
+        context.coordinator.onWindowDeactivate = onWindowDeactivate
+        context.coordinator.onWindowClose = onWindowClose
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -38,11 +42,12 @@ struct WindowAccessor: NSViewRepresentable {
         )
     }
 
-    class Coordinator: NSObject, NSWindowDelegate {
+    class Coordinator: NSObject {
         weak var window: NSWindow?
         var onWindowActive: ((NSWindow?) -> Void)?
         var onWindowDeactivate: ((NSWindow?) -> Void)?
         var onWindowClose: (() -> Void)?
+        private var observers: [NSObjectProtocol] = []
 
         init(onWindowActive: ((NSWindow?) -> Void)? = nil,
              onWindowDeactivate: ((NSWindow?) -> Void)? = nil,
@@ -52,16 +57,35 @@ struct WindowAccessor: NSViewRepresentable {
             self.onWindowDeactivate = onWindowDeactivate
         }
 
-        func windowWillClose(_ notification: Notification) {
-            onWindowClose?()
-        }
-        
-        func windowDidBecomeKey(_ notification: Notification) {
-            onWindowActive?(window)
+        /// Observes the window through NotificationCenter rather than replacing `window.delegate`, so AppKit and
+        /// SwiftUI keep their own delegates (such as `DocumentGroup`'s `NSDocument` / `NSWindowController`).
+        func attach(to window: NSWindow) {
+            detach()
+            self.window = window
+            let center = NotificationCenter.default
+            observers = [
+                center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: nil) { [weak self] _ in
+                    self?.onWindowClose?()
+                },
+                center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: nil) { [weak self] _ in
+                    guard let self else { return }
+                    self.onWindowActive?(self.window)
+                },
+                center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: nil) { [weak self] _ in
+                    guard let self else { return }
+                    self.onWindowDeactivate?(self.window)
+                }
+            ]
         }
 
-        func windowDidResignKey(_ notification: Notification) {
-            onWindowDeactivate?(window)
+        func detach() {
+            let center = NotificationCenter.default
+            for observer in observers { center.removeObserver(observer) }
+            observers = []
+        }
+
+        deinit {
+            detach()
         }
     }
 }

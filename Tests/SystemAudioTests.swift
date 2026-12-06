@@ -20,6 +20,8 @@ final class FakeTapHardware: TapHardware {
     var format: AudioStreamBasicDescription
     var deviceRate: Double? = nil
     var alive = true
+    var aggregateAlive: Bool? = nil
+    var onStartDevice: (() -> Void)? = nil
     var refusedClocks = [String?]()
     /// The aggregate device's input and output streams
     var streams = (input: 1, output: 2)
@@ -34,7 +36,7 @@ final class FakeTapHardware: TapHardware {
     private(set) var aggregateTap: String?
     private(set) var watchers = [() -> Void]()
     private(set) var watchedObjects = [AudioObjectID]()
-    private var watcherQueues = [DispatchQueue]()
+    private var watcherQueues = [DispatchQueue?]()
     /// The audio process objects of the process that plays calls, and what the call taps were made of
     var callObjects = [AudioObjectID]()
     private(set) var tappedProcesses = [[AudioObjectID]]()
@@ -58,7 +60,13 @@ final class FakeTapHardware: TapHardware {
 
     /// The list of audio process objects changed: its listeners hear of it on their queues, as Core Audio's do
     func notifyProcessList() {
-        for (index, object) in watchedObjects.enumerated() where object == CoreAudioTapHardware.system { watcherQueues[index].async(execute: watchers[index]) }
+        for (index, object) in watchedObjects.enumerated() where object == CoreAudioTapHardware.system {
+            if let queue = watcherQueues[index] {
+                queue.async(execute: watchers[index])
+            } else {
+                watchers[index]()
+            }
+        }
     }
 
     func callProcessObjects() -> [AudioObjectID] { callObjects }
@@ -75,6 +83,7 @@ final class FakeTapHardware: TapHardware {
     }
     func builtInOutputDevice() -> TapOutputDevice? { failing == "builtIn" ? nil : builtIn }
     func isAlive(deviceUID: String) -> Bool { alive }
+    func isAlive(_ device: AudioObjectID) -> Bool { aggregateAlive ?? alive }
     func createTap(excluding excluded: [AudioObjectID]) throws -> (id: AudioObjectID, uid: String) {
         try step("createTap")
         self.excluded = excluded
@@ -106,12 +115,15 @@ final class FakeTapHardware: TapHardware {
         try step(input ? "usage in" : "usage out")
         usage[input] = isOn
     }
-    func startDevice(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) throws { try step("start") }
+    func startDevice(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) throws {
+        try step("start")
+        onStartDevice?()
+    }
     func stopDevice(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) -> OSStatus { journal.note("stop"); return noErr }
     func destroyIOProc(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) -> OSStatus { journal.note("destroyIOProc"); return noErr }
     func destroyAggregateDevice(_ device: AudioObjectID) -> OSStatus { journal.note("destroyAggregate"); return noErr }
     func destroyTap(_ tap: AudioObjectID) -> OSStatus { journal.note("destroyTap"); return noErr }
-    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue, _ changed: @escaping () -> Void) -> TapListener? {
+    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue?, _ changed: @escaping () -> Void) -> TapListener? {
         journal.note("watch")
         watchers.append(changed)
         watchedObjects.append(object)
@@ -396,11 +408,11 @@ func systemAudioTests() async {
         let journal = Journal()
         let hardware = FakeTapHardware(journal, format: tapFormat(interleaved: true))
         hardware.streams = (input: 2, output: 1)
-        var tap: SystemAudioTap? = try SystemAudioTap(hardware: hardware, clock: .defaultOutput, queue: DispatchQueue(label: "test"), deliver: { _ in }, outputChanged: {})
+        let tap = try SystemAudioTap(hardware: hardware, clock: .defaultOutput, queue: DispatchQueue(label: "test"), deliver: { _ in }, outputChanged: {})
         expectEqual(hardware.usage[true], [false, true], "the headset's microphone is not opened")
         expectEqual(hardware.usage[false], [false], "nothing is played")
         expectEqual(journal.all.prefix(6), ["createTap", "createAggregate", "createIOProc", "usage in", "usage out", "start"], "set before the device starts")
-        tap = nil
+        tap.stop()
 
         // A device without output streams of its own: only the input is set
         let quiet = FakeTapHardware(Journal(), format: tapFormat(interleaved: true))
@@ -933,5 +945,164 @@ func systemAudioTests() async {
         expect(run.failures.isEmpty, "no failure: \(run.failures)")
         let seconds = try await TestMovie.seconds(of: try require(run.recording.systemAudioURL, "system audio file"))
         expectClose(seconds, 2, within: 0.05, "two seconds in the file")
+    }
+
+    await test("system audio converter: 48 kHz 2ch float32 interleaved fast-path deinterleaves exact samples") {
+        expect(SystemAudioConverter.isInterleaved48kStereoFloat(tapFormat(rate: 48000, channels: 2, interleaved: true)), "48 kHz 2ch float32 interleaved hits fast path")
+        expect(!SystemAudioConverter.isInterleaved48kStereoFloat(tapFormat(rate: 48000, channels: 2, interleaved: false)), "non-interleaved is already delivered")
+        expect(!SystemAudioConverter.isInterleaved48kStereoFloat(tapFormat(rate: 44100, channels: 2, interleaved: true)), "44.1 kHz uses resampler")
+        expect(!SystemAudioConverter.isInterleaved48kStereoFloat(tapFormat(rate: 48000, channels: 4, interleaved: true)), "4ch uses converter")
+
+        let converter = try require(SystemAudioConverter(), "converter")
+        let format = tapFormat(rate: 48000, channels: 2, interleaved: true)
+        for index in 0..<5 {
+            let frames = 480 + index * 32
+            let pts = time(10 + Double(index) * 0.01)
+            let buffer = try tapBuffer(format, frames: frames, at: pts)
+            let out = try require(converter.convert(buffer), "fast-path converted buffer \(index)")
+            let asbd = try require(out.formatDescription?.audioStreamBasicDescription, "output format")
+            expect(SystemAudioConverter.isDelivered(as: asbd), "delivered format")
+            expectEqual(out.numSamples, frames, "exact frame count")
+            expectEqual(out.presentationTimeStamp, pts, "exact pts")
+            let channels = samplesByChannel(of: out)
+            expectEqual(channels.count, 2, "stereo output")
+            expectEqual(channels[0].count, frames, "left channel length")
+            expectEqual(channels[1].count, frames, "right channel length")
+            expectClose(Double(channels[0][0]), 0.001, within: 0.000_001, "left sample 0")
+            expectClose(Double(channels[1][0]), 0.002, within: 0.000_001, "right sample 0")
+            expectClose(Double(channels[0][frames - 1]), Double(frames) * 0.001, within: 0.000_1, "left last sample")
+            expectClose(Double(channels[1][frames - 1]), Double(frames) * 0.002, within: 0.000_1, "right last sample")
+        }
+    }
+
+    await test("system audio converter: 4-channel tap buffers produce non-zero stereo output") {
+        for interleaved in [true, false] {
+            for withLayout in [true, false] {
+                let label = "4ch \(interleaved ? "interleaved" : "non-interleaved") \(withLayout ? "unknown-layout" : "layoutless")"
+                let format = tapFormat(rate: 48000, channels: 4, interleaved: interleaved)
+                var asbd = format
+                let layout = try require(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 4), "4ch layout")
+                let avFormat = try require(AVAudioFormat(streamDescription: &asbd, channelLayout: layout), "4ch avFormat")
+                let pcm = try require(AVAudioPCMBuffer(pcmFormat: avFormat, frameCapacity: 480), "4ch pcm")
+                pcm.frameLength = 480
+                fill(pcm, amplitude: 0.5)
+                let description: CMAudioFormatDescription
+                if withLayout {
+                    description = try SystemAudioBuffers.formatDescription(format)
+                } else {
+                    var created: CMAudioFormatDescription?
+                    let status = CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd,
+                                                                layoutSize: 0, layout: nil,
+                                                                magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                                                                formatDescriptionOut: &created)
+                    guard status == noErr, let made = created else { throw TestError("format description failed: \(status)") }
+                    description = made
+                }
+                let buffer = try require(AudioSilence.sampleBuffer(from: pcm, description: description, at: time(5)), "4ch sample buffer")
+                let converter = try require(SystemAudioConverter(), "converter")
+                let converted = try require(converter.convert(buffer), "\(label): converted")
+                let outAsbd = try require(converted.formatDescription?.audioStreamBasicDescription, "output asbd")
+                expect(SystemAudioConverter.isDelivered(as: outAsbd), "\(label): ScreenCaptureKit format")
+                let channels = samplesByChannel(of: converted)
+                expectEqual(channels.count, 2, "\(label): stereo")
+                let leftPeak = channels[0].map(abs).max() ?? 0
+                let rightPeak = channels[1].map(abs).max() ?? 0
+                expect(leftPeak > 0.3 && rightPeak > 0.3, "\(label): non-zero on both channels (L=\(leftPeak), R=\(rightPeak))")
+            }
+        }
+    }
+
+    await test("system audio source: 100 consecutive conversion failures rebuild the tap") {
+        let fakes = FakeTapFactory()
+        let queue = DispatchQueue(label: "HoldfastTests.convertFail")
+        let source = SystemAudioSource(factory: fakes.factory, sampleQueue: queue, stallSeconds: 60, checkInterval: 0.05, waitScale: 0.02) { _ in }
+        try source.start()
+        let first = try require(fakes.taps.first, "first tap")
+        // Build a non-audio CMSampleBuffer that SystemAudioConverter.convert rejects
+        var textDesc: CMFormatDescription?
+        CMFormatDescriptionCreate(allocator: nil, mediaType: kCMMediaType_Text, mediaSubType: 0, extensions: nil, formatDescriptionOut: &textDesc)
+        var rawBad: CMSampleBuffer?
+        CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: true, makeDataReadyCallback: nil, refcon: nil,
+                             formatDescription: textDesc, sampleCount: 0, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+                             sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &rawBad)
+        let bad = try require(rawBad, "unconvertible buffer")
+        for _ in 0..<SystemAudioSource.unconvertedLimit {
+            first.deliver(bad)
+        }
+        expect(await waitUntil { fakes.taps.count >= 2 }, "tap rebuilt after \(SystemAudioSource.unconvertedLimit) conversion failures")
+        expect(RecLog.lines.contains { $0.contains("its buffers cannot be converted") }, "logged conversion failure rebuild: \(RecLog.lines)")
+        source.stopNow()
+    }
+
+    await test("system audio source: tail buffers queued before stop are still delivered after source is released") {
+        let fakes = FakeTapFactory()
+        let queue = DispatchQueue(label: "HoldfastTests.tail")
+        let gate = DispatchSemaphore(value: 0)
+        let delivered = Journal()
+        var source: SystemAudioSource? = SystemAudioSource(factory: fakes.factory, sampleQueue: queue, stallSeconds: 60) { _ in
+            delivered.note("sample")
+        }
+        try source?.start()
+        let tap = try require(fakes.taps.first, "tap")
+        // Hold the sample queue so delivered buffers pile up behind it
+        await withCheckedContinuation { (entered: CheckedContinuation<Void, Never>) in
+            queue.async {
+                entered.resume()
+                gate.wait()
+            }
+        }
+        for i in 0..<3 {
+            tap.deliver(try tapBuffer(tapFormat(interleaved: true), frames: 480, at: time(10 + Double(i) * 0.01)))
+        }
+        // Stop and release the source BEFORE sampleQueue drains
+        source?.stopNow()
+        source = nil
+        gate.signal()
+        queue.sync {}
+        expectEqual(delivered.count("sample"), 3, "all 3 queued tail buffers were delivered after stop and release")
+    }
+
+    await test("system audio tap: aggregate DeviceIsAlive on .none clock closes gate and triggers rebuild") {
+        let hardware = FakeTapHardware(Journal(), format: tapFormat(interleaved: true))
+        var delivered = 0
+        var changes = 0
+        let tap = try SystemAudioTap(hardware: hardware, clock: .none, queue: DispatchQueue(label: "test"), deliver: { _ in delivered += 1 }, outputChanged: { changes += 1 })
+        var asbd = tapFormat(interleaved: true)
+        let pcm = try require(AVAudioPCMBuffer(pcmFormat: try require(AVAudioFormat(streamDescription: &asbd), "format"), frameCapacity: 64), "pcm")
+        pcm.frameLength = 64
+        hardware.runIO(pcm.audioBufferList, host: hostTicks())
+        expectEqual(delivered, 1, "delivered while alive")
+        hardware.alive = false
+        hardware.notifyWatchers()
+        expectEqual(changes, 1, "aggregate death on .none clock requests rebuild")
+        hardware.runIO(pcm.audioBufferList, host: hostTicks())
+        expectEqual(delivered, 1, "gate closed immediately so no further buffers pass")
+        tap.stop()
+    }
+
+    await test("system audio tap: sample-rate change during startDevice is caught immediately") {
+        let hardware = FakeTapHardware(Journal(), format: tapFormat(rate: 48000, interleaved: true))
+        hardware.deviceRate = 48000
+        hardware.onStartDevice = { hardware.deviceRate = 24000 }
+        var delivered = 0
+        var changes = 0
+        let tap = try SystemAudioTap(hardware: hardware, clock: .builtInOutput, queue: DispatchQueue(label: "test"), deliver: { _ in delivered += 1 }, outputChanged: { changes += 1 })
+        expectEqual(changes, 1, "startup rate race detected immediately after installing listeners")
+        var asbd = tapFormat(rate: 48000, interleaved: true)
+        let pcm = try require(AVAudioPCMBuffer(pcmFormat: try require(AVAudioFormat(streamDescription: &asbd), "format"), frameCapacity: 64), "pcm")
+        pcm.frameLength = 64
+        hardware.runIO(pcm.audioBufferList, host: hostTicks())
+        expectEqual(delivered, 0, "gate is already closed so no mis-rated buffer escapes")
+        tap.stop()
+    }
+
+    await test("system audio tap: call tap logs under 'Call audio tap:' prefix") {
+        let hardware = FakeTapHardware(Journal(), format: tapFormat(rate: 48000, interleaved: true))
+        hardware.deviceRate = 44100
+        let lines = RecLog.lines.count
+        let tap = try SystemAudioTap(hardware: hardware, clock: .none, processes: [101], queue: DispatchQueue(label: "test"), deliver: { _ in }, outputChanged: {})
+        expect(RecLog.lines.dropFirst(lines).contains { $0.hasPrefix("Call audio tap:") }, "call tap uses Call audio tap prefix: \(RecLog.lines.dropFirst(lines))")
+        expect(!RecLog.lines.dropFirst(lines).contains { $0.hasPrefix("System audio tap:") }, "no System audio tap prefix on call tap")
+        tap.stop()
     }
 }

@@ -42,6 +42,7 @@ struct HighlightMask: View {
                 .fixedSize()
                 .onDisappear {
                     if let mask = WindowHighlighter.shared.mask {
+                        WindowHighlighter.shared.mask = nil
                         mask.close()
                     }
                 }
@@ -61,6 +62,7 @@ struct HighlightMask: View {
     }
     
     func startRecording() {
+        guard withRecorder({ $0.canStart() }) else { return }
         closeAllWindow()
         switch WindowHighlighter.shared.mode {
         case .area:
@@ -107,17 +109,20 @@ class WindowHighlighter {
     func registerMouseMonitor(mode: PickMode = .window) {
         closeAllWindow()
         self.mode = mode
-        // A run loop block: the tip is modal, and must not hold up the main queue
-        UserNotice.onMainRunLoop {
+        // Show the tip before creating covers or installing monitors so the picker cannot steal focus or Esc from the modal alert.
+        UserNotice.onMainRunLoop { [weak self] in
+            guard let self else { return }
             // The ids are those dismissed tips were stored under
             switch mode {
             case .area: tips("Click on a window to select its area\nor press Esc to cancel.", id: "qr.how-to-select.note2")
             case .window: tips("Click the window you want to record\nor press Esc to cancel.", id: "qr.how-to-select.note")
             }
-            // The tip's alert had the keyboard
-            self.makeCoverKey()
+            guard withRecorder({ $0.canStart() }) else { return }
+            self.beginHighlighting()
         }
-        
+    }
+
+    private func beginHighlighting() {
         for screen in NSScreen.screens {
             let cover = EscPanel(contentRect: screen.frame, styleMask: [.nonactivatingPanel, .fullSizeContentView], backing: .buffered, defer: false)
             cover.contentView = NSHostingView(rootView: CoverView())
@@ -143,11 +148,11 @@ class WindowHighlighter {
         }
         
         if mouseMonitor == nil {
-            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { _ in self.updateMask() }
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in self?.updateMask() }
         }
         if mouseMonitorL == nil {
-            mouseMonitorL = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { event in
-                self.updateMask()
+            mouseMonitorL = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
+                self?.updateMask()
                 return event
             }
         }
@@ -155,8 +160,15 @@ class WindowHighlighter {
         
     /// Esc: the picker ends and nothing is chosen
     func cancel() {
-        mask?.close()
+        clearMask()
         stopMouseMonitor()
+    }
+
+    private func clearMask() {
+        let current = mask
+        mask = nil
+        targetWindowID = nil
+        current?.close()
     }
     
     /// The covers ignore the mouse and are over other applications' windows, so Esc only reaches the picker
@@ -186,18 +198,19 @@ class WindowHighlighter {
     }
     
     func updateMask() {
-        guard let targetWindow = getWindowUnderMouse() else {
-            if targetWindowID != nil {
-                mask?.close()
-                targetWindowID = nil
+        let ownPID = Int(ProcessInfo.processInfo.processIdentifier)
+        guard let targetWindow = getWindowUnderMouse(),
+              let ownerPID = targetWindow[kCGWindowOwnerPID as String] as? Int,
+              ownerPID != ownPID else {
+            if targetWindowID != nil || mask != nil {
+                clearMask()
                 makeCoverKey()
             }
             return
         }
         
-        if let app = targetWindow["kCGWindowOwnerName"] as? String, app != Bundle.main.appName,
-           let windowID = targetWindow["kCGWindowNumber"] as? Int, targetWindowID != windowID {
-            mask?.close()
+        if let windowID = targetWindow[kCGWindowNumber as String] as? Int, targetWindowID != windowID {
+            clearMask()
             targetWindowID = windowID
             createMaskWindow(window: targetWindow)
         }
@@ -239,15 +252,22 @@ class WindowHighlighter {
     }
     
     func getAllCGWindows() -> [[String: Any]]? {
-        guard var windowList = CGWindowListCopyWindowInfo([.excludeDesktopElements,.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        guard var windowList = CGWindowListCopyWindowInfo([.excludeDesktopElements, .optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
-        
-        windowList = windowList.filter({
-            !["SystemUIServer", "Window Server"].contains($0["kCGWindowOwnerName"] as? String)
-            && $0["kCGWindowAlpha"] as? NSNumber != 0
-            && $0["kCGWindowLayer"] as? NSNumber == 0
-        })
+        let maskNumber = mask?.windowNumber
+        windowList = windowList.filter { window in
+            if let number = window[kCGWindowNumber as String] as? Int, number == maskNumber { return false }
+            guard !["SystemUIServer", "Window Server", "Dock", "Control Center", "Notification Center"].contains(window[kCGWindowOwnerName as String] as? String),
+                  window[kCGWindowAlpha as String] as? NSNumber != 0,
+                  window[kCGWindowLayer as String] as? NSNumber == 0,
+                  let frame = getCGWindowFrame(window: window),
+                  frame.width > 40, frame.height > 40 else { return false }
+            if let name = window[kCGWindowName as String] as? String, name == "Window" || name.contains("Item-0") {
+                return false
+            }
+            return true
+        }
         
         return windowList
     }
@@ -274,11 +294,14 @@ class WindowHighlighter {
 
 class EscPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) {
-        self.close()
         WindowHighlighter.shared.cancel()
     }
     override var canBecomeKey: Bool {
         return true
+    }
+    override func close() {
+        super.close()
+        contentView = nil
     }
 }
 

@@ -317,4 +317,28 @@ func filesTests() async {
         expectEqual(audio.finalURL.pathExtension, "mp3", "and converted")
         expectEqual(audio.audioEncoder, "aac", "encoder")
     }
+
+    await test("Store: newBase standardizes trailing slashes against reserved paths, and adoptMergedSystemAudio keeps sources atomically") {
+        let folder = try Suite.folder("store-reserved-adopt")
+        var parts = DateComponents()
+        (parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second) = (2026, 6, 15, 12, 0, 0)
+        let date = try require(Calendar.current.date(from: parts), "date")
+        let storeWithSlash = RecordingFileStore(directory: folder.path + "/")
+        let expected = RecordingFileStore.basePath(directory: folder.path, prefix: prefix, date: date)
+        expectEqual(storeWithSlash.newBase(date: date, reserved: [expected]), expected + " (2)", "trailing slash does not bypass reserved check")
+        expectEqual(storeWithSlash.newBase(date: date, reserved: [RecordingFolders.standard(expected)]), expected + " (2)", "standardized reserved path also matches")
+
+        let tap = folder.appendingPathComponent("sys.m4a")
+        let merged = folder.appendingPathComponent("sys.mixing.m4a")
+        let keptTap = folder.appendingPathComponent("sys-tap.m4a")
+        let backup = folder.appendingPathComponent("sys-backup.m4a")
+        try Data("original tap".utf8).write(to: tap)
+        try Data("merged audio".utf8).write(to: merged)
+        try Data("backup audio".utf8).write(to: backup)
+        try RecordingFileStore.adoptMergedSystemAudio(merged: merged, tap: tap, keptTap: keptTap, backup: backup, keepSources: true)
+        expectEqual(try Data(contentsOf: tap), Data("merged audio".utf8), "tap atomically replaced with merged")
+        expectEqual(try Data(contentsOf: keptTap), Data("original tap".utf8), "original tap preserved at keptTap")
+        expectEqual(try Data(contentsOf: backup), Data("backup audio".utf8), "backup preserved when keepSources is true")
+        expect(!FileManager.default.fileExists(atPath: merged.path), "staging file moved into place")
+    }
 }

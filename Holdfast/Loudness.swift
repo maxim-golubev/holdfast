@@ -76,7 +76,9 @@ struct LoudnessMeter {
         guard count > 0 else { return }
         for frame in 0..<count {
             for channel in 0..<channels {
-                let weighted = highPass[channel].run(shelf[channel].run(Double(samples[frame * channels + channel])))
+                let raw = samples[frame * channels + channel]
+                let sample = raw.isFinite ? max(-1e6, min(1e6, Double(raw))) : 0.0
+                let weighted = highPass[channel].run(shelf[channel].run(sample))
                 sum += weighted * weighted
             }
             filled += 1
@@ -289,7 +291,15 @@ struct PeakLimiter {
             let slot = (written & ringMask) * channels
             var loudest: Float = 0
             for channel in 0..<channels {
-                let value = samples[frame * channels + channel]
+                let raw = samples[frame * channels + channel]
+                let value: Float
+                if !raw.isFinite {
+                    value = 0
+                } else if abs(raw) <= 1e6 {
+                    value = raw
+                } else {
+                    value = raw > 0 ? 1e6 : -1e6
+                }
                 ring[slot + channel] = value
                 loudest = max(loudest, abs(value))
             }

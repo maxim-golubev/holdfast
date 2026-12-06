@@ -282,4 +282,27 @@ func packageTests() async {
         }
         await expectThrows("measuring it") { _ = try await RecordingMixer.packageLeveling(system: garbage, microphone: microphone) }
     }
+
+    await test("Package mix: non-48 kHz .qma files mix continuously without 1-sample zero gaps") {
+        for rate in [44100.0, 24000.0] {
+            let folder = try Suite.folder("package rate \(Int(rate))")
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2, AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false,
+            ]
+            // Constant DC + low-frequency offset (0.3 + 0.1 * sin) so any 1-sample zero dropout is immediately obvious (< 0.1)
+            let count = Int(rate * 3)
+            let wave = (0..<count).map { Float(0.3 + 0.1 * sin(2 * Double.pi * 200 * Double($0) / rate)) }
+            let silence = [Float](repeating: 0, count: count)
+            let sys = try TestPackage.write(wave, to: folder.appendingPathComponent("sys.caf"), settings: settings)
+            let mic = try TestPackage.write(silence, to: folder.appendingPathComponent("mic.caf"), settings: settings)
+            let output = folder.appendingPathComponent("mix.caf")
+            try await RecordingMixer.mixPackage(system: sys, microphone: mic, volumes: (1, 1), to: output, settings: TestPackage.float)
+            let mixed = try TestPackage.samples(of: output)
+            expectClose(Double(mixed.count / 2) / 48000, 3, within: 0.05, "\(Int(rate)) Hz: 3 s output at 48 kHz")
+            // Check interior (0.1 s ..< 2.9 s): continuous wave in [0.2, 0.4] must have zero 1-sample zero dropouts
+            let dropouts = (4800..<(mixed.count / 2 - 4800)).filter { abs(mixed[$0 * 2]) < 0.05 }.count
+            expectEqual(dropouts, 0, "\(Int(rate)) Hz: no 1-sample zero gaps in resampled mix")
+        }
+    }
 }

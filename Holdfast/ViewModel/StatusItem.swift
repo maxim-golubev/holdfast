@@ -35,9 +35,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// The items whose text changes while the menu is open
+    /// The items whose text or enabled state changes while the menu is open
     private enum Tag: Int {
-        case pause = 1, mute, line, saving
+        case pause = 1, mute, line, saving, start
     }
 
     private var item: NSStatusItem?
@@ -83,19 +83,20 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             // A symbol this system does not have must not leave an empty, unclickable item
             let title = button.image == nil && display.title.isEmpty ? "Holdfast" : display.title
             let text = StatusItemController.attributed(title)
-            // The width is set before the text, and never made smaller while there is something to show: an item
-            // that is resized for every new text shows the text cut off for a moment and pushes its neighbours about
+            button.attributedTitle = text
+            button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+            // Never shrink while a recording runs so neighbours do not jump; take the larger of AppKit's fitting
+            // width (accounting for Liquid Glass margins and Bold Text) and the measured text/symbol width.
             if display.kind == .idle {
                 item.length = NSStatusItem.variableLength
             } else {
                 if !display.kind.keepsWidth(after: shown?.kind) { heldLength = 0 }
                 let symbolWidth = button.image?.size.width ?? 0
-                let needed = (symbolWidth + (title.isEmpty ? 0 : StatusItemController.symbolTitleGap + text.size().width) + StatusItemController.buttonPadding).rounded(.up)
+                let measured = (symbolWidth + (title.isEmpty ? 0 : StatusItemController.symbolTitleGap + text.size().width) + StatusItemController.buttonPadding).rounded(.up)
+                let needed = max(measured, button.fittingSize.width.rounded(.up))
                 heldLength = max(heldLength, needed)
                 if item.length != heldLength { item.length = heldLength }
             }
-            button.attributedTitle = text
-            button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
             button.toolTip = display.detail
             button.setAccessibilityLabel(display.accessibilityLabel)
             shown = display
@@ -339,11 +340,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
             // Nothing can be started while the app waits to quit (`canStart`)
             let starts = [
-                add("Record System Audio", symbol: "waveform", #selector(recordSystemAudio)),
-                add("Record Screen…", symbol: "tv.inset.filled", #selector(chooseScreen)),
-                add("Record Screen Area…", symbol: "viewfinder", #selector(chooseArea)),
-                add("Record Application…", symbol: "app", #selector(chooseApplication)),
-                add("Record Window…", symbol: "macwindow", #selector(chooseWindow)),
+                add("Record System Audio", symbol: "waveform", #selector(recordSystemAudio), tag: .start),
+                add("Record Screen…", symbol: "tv.inset.filled", #selector(chooseScreen), tag: .start),
+                add("Record Screen Area…", symbol: "viewfinder", #selector(chooseArea), tag: .start),
+                add("Record Application…", symbol: "app", #selector(chooseApplication), tag: .start),
+                add("Record Window…", symbol: "macwindow", #selector(chooseWindow), tag: .start),
             ]
             starts.forEach { $0.isEnabled = !recorder.quitRequested }
             menu.addItem(.separator())
@@ -383,6 +384,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         if let saving = menu.item(withTag: Tag.saving.rawValue) {
             if let text = display.saving, saving.title != text { saving.title = text }
             if saving.isHidden != (display.saving == nil) { saving.isHidden = display.saving == nil }
+        }
+        let canStart = !recorder.quitRequested
+        for item in menu.items where item.tag == Tag.start.rawValue {
+            if item.isEnabled != canStart { item.isEnabled = canStart }
         }
     }
 
@@ -487,7 +492,7 @@ final class WarningPanel {
 }
 
 /// A hosting view whose buttons take the first click: the panel is never key and its app is usually not active
-private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
@@ -506,6 +511,7 @@ private struct WarningBanner: View {
                 Text(text).fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: 240, alignment: .leading)
+            .accessibilityElement(children: .combine)
             Button(action: close) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
@@ -518,6 +524,6 @@ private struct WarningBanner: View {
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(.orange.opacity(0.6), lineWidth: 1))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 }

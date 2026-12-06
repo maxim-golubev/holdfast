@@ -11,76 +11,100 @@ import ScreenCaptureKit
 struct WinSelector: View {
     @StateObject var viewModel = WindowSelectorViewModel()
     @State private var selected = [SCWindow]()
-    @State private var display: SCDisplay?
     @State private var selectedTab = 0
+    @State private var hasPickedInitialTab = false
     @State private var isShowingListOptions = false
     @State private var disableFilter = false
     @State private var donotCapture = false
     @State private var autoStop = 0
     var appDelegate = AppDelegate.shared
+
+    private var sortedDisplays: [(key: SCDisplay, value: [WindowThumbnail])] {
+        viewModel.windowThumbnails.sorted(by: { $0.key.displayID < $1.key.displayID })
+    }
+
+    private var activeDisplay: SCDisplay? {
+        let displays = sortedDisplays
+        guard !displays.isEmpty else { return nil }
+        return displays[min(max(0, selectedTab), displays.count - 1)].key
+    }
     
     var body: some View {
+        let allApps = sortedDisplays
         SelectorWindow(prompt: "Select one or more windows to record") {
-            TabView(selection: $selectedTab) {
-                let allApps = viewModel.windowThumbnails.sorted(by: { $0.key.displayID < $1.key.displayID })
-                ForEach(Array(allApps.enumerated()), id: \.element.key) { index, element in
-                    let (screen, thumbnails) = element
-                    ScrollView(.vertical) {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 8)], spacing: 8) {
-                            ForEach(thumbnails, id: \.window.windowID) { item in
-                                let title = item.window.title ?? ""
-                                let isSelected = selected.contains(item.window)
-                                Button {
-                                    if !isSelected {
-                                        selected.append(item.window)
-                                    } else {
-                                        selected.removeAll{ $0 == item.window }
-                                    }
-                                } label: {
-                                    VStack(spacing: 4) {
-                                        Thumbnail(image: item.image)
-                                            .frame(width: 160, height: 90)
-                                            .overlay(alignment: .bottom) {
-                                                if let app = item.window.owningApplication, let icon = ScreenContent.getAppIcon(app) {
-                                                    Image(nsImage: icon)
-                                                        .resizable()
-                                                        .aspectRatio(contentMode: .fit)
-                                                        .frame(width: 40, height: 40)
-                                                }
+            Group {
+                if !viewModel.isReady {
+                    ProgressView("Loading windows…")
+                } else if allApps.isEmpty {
+                    Text("No recordable windows found.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    TabView(selection: $selectedTab) {
+                        ForEach(Array(allApps.enumerated()), id: \.element.key) { index, element in
+                            let (screen, thumbnails) = element
+                            ScrollView(.vertical) {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 8)], spacing: 8) {
+                                    ForEach(thumbnails, id: \.window.windowID) { item in
+                                        let title = item.window.title ?? ""
+                                        let isSelected = selected.contains(item.window)
+                                        Button {
+                                            if !isSelected {
+                                                selected.append(item.window)
+                                            } else {
+                                                selected.removeAll{ $0 == item.window }
                                             }
-                                        Text(title)
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                            .frame(width: 160)
+                                        } label: {
+                                            VStack(spacing: 4) {
+                                                Thumbnail(image: item.image)
+                                                    .frame(width: 160, height: 90)
+                                                    .overlay(alignment: .bottom) {
+                                                        if let icon = item.icon {
+                                                            Image(nsImage: icon)
+                                                                .resizable()
+                                                                .aspectRatio(contentMode: .fit)
+                                                                .frame(width: 40, height: 40)
+                                                        }
+                                                    }
+                                                Text(title)
+                                                    .font(.system(size: 12))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.tail)
+                                                    .frame(width: 160)
+                                            }
+                                            .modifier(SelectableItem(isSelected: isSelected))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(title)
+                                        .accessibilityLabel(title.isEmpty ? "Untitled window of \(item.window.owningApplication?.applicationName ?? "an application")" : title)
                                     }
-                                    .modifier(SelectableItem(isSelected: isSelected))
                                 }
-                                .buttonStyle(.plain)
-                                .help(title)
-                                .accessibilityLabel(title.isEmpty ? "Untitled window of \(item.window.owningApplication?.applicationName ?? "an application")" : title)
+                                .padding(8)
                             }
+                            .tag(index)
+                            .tabItem { Text(screen.nsScreen?.localizedName ?? "Display \(index)") }
                         }
-                        .padding(8)
                     }
-                    .tag(index)
-                    .tabItem { Text(screen.nsScreen?.localizedName ?? "Display \(index)") }
-                    .onAppear{ display = screen }
+                    .onChange(of: selectedTab) { selected.removeAll() }
                 }
             }
-            .onChange(of: selectedTab) { selected.removeAll() }
             .onReceive(viewModel.$isReady) { isReady in
-                if isReady {
-                    let allApps = viewModel.windowThumbnails.sorted(by: { $0.key.displayID < $1.key.displayID })
+                guard isReady else { return }
+                let displays = sortedDisplays
+                if !hasPickedInitialTab {
+                    hasPickedInitialTab = true
                     if let s = NSApp.windows(.windowSelector).first?.screen,
-                       let index = allApps.firstIndex(where: { $0.key.displayID == s.displayID }) {
+                       let index = displays.firstIndex(where: { $0.key.displayID == s.displayID }) {
                         selectedTab = index
+                        return
                     }
+                }
+                if selectedTab >= displays.count {
+                    selectedTab = max(0, displays.count - 1)
                 }
             }
         } bar: {
-            SelectorBar(autoStop: $autoStop, canStart: !selected.isEmpty && display != nil, start: startRecording) {
+            SelectorBar(autoStop: $autoStop, canStart: !selected.isEmpty && activeDisplay != nil, start: startRecording) {
                 SymbolButton("Refresh", symbol: "arrow.clockwise.circle.fill", color: .blue, help: "Look for the windows again") { reload() }
                 Button {
                     isShowingListOptions = true
@@ -128,7 +152,7 @@ struct WinSelector: View {
     }
     
     func startRecording() {
-        guard let display = display else { return }
+        guard withRecorder({ $0.canStart() }), let display = activeDisplay else { return }
         closeAllWindow()
         appDelegate.createCountdownPanel(screen: display) {
             RecorderController.shared.start(type: selected.count < 2 ? .window : .windows, display: display, windows: selected, applications: nil, autoStop: autoStop)
@@ -142,11 +166,16 @@ struct WinSelector: View {
 final class WindowSelectorViewModel: ObservableObject {
     @Published private(set) var windowThumbnails = [SCDisplay: [WindowThumbnail]]()
     @Published private(set) var isReady = false
+    private var appIcons = [String: NSImage]()
     private var generation = 0
     private var pictures: Task<Void, Never>?
 
     init() {
         reload()
+    }
+
+    deinit {
+        pictures?.cancel()
     }
 
     /// `untitled`: list windows without a title too. `pictures`: replace each placeholder with a picture of the window.
@@ -163,18 +192,30 @@ final class WindowSelectorViewModel: ObservableObject {
                 && $0.owningApplication?.applicationName != ""
                 && (untitled || $0.title != "")
             }
+            var icons = self.appIcons
             let displays = ScreenContent.availableContent?.displays ?? []
             var list = [SCDisplay: [WindowThumbnail]]()
             for window in windows {
+                var icon: NSImage?
+                if let app = window.owningApplication {
+                    if let cached = icons[app.bundleIdentifier] {
+                        icon = cached
+                    } else if let loaded = ScreenContent.getAppIcon(app) {
+                        icons[app.bundleIdentifier] = loaded
+                        icon = loaded
+                    }
+                }
                 for display in displays where NSIntersectsRect(window.frame, display.frame) {
-                    list[display, default: []].append(WindowThumbnail(image: .unknowScreen, window: window))
+                    list[display, default: []].append(WindowThumbnail(image: .unknowScreen, icon: icon, window: window))
                 }
             }
+            self.appIcons = icons
             self.windowThumbnails = list
             self.isReady = true
             guard takesPictures else { return }
             self.pictures = Task { [weak self] in
                 for window in windows {
+                    guard !Task.isCancelled else { return }
                     let image = await Self.picture(of: window)
                     guard let self, !Task.isCancelled else { return }
                     guard let image else { continue }
@@ -199,7 +240,7 @@ final class WindowSelectorViewModel: ObservableObject {
             let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
             return NSImage(cgImage: image, size: .zero)
         } catch {
-            print("No picture of window \(window.windowID): \(error.localizedDescription)")
+            RecLog.write("No picture of window \(window.windowID): \(error.localizedDescription)")
             return nil
         }
     }
@@ -207,5 +248,6 @@ final class WindowSelectorViewModel: ObservableObject {
 
 struct WindowThumbnail {
     var image: NSImage
+    let icon: NSImage?
     let window: SCWindow
 }

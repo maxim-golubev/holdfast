@@ -64,6 +64,7 @@ private struct SectionNote: View {
 struct RecordingSettings: View {
     @AppStorage(AppSettings.$encoder)          private var encoder: Encoder
     @AppStorage(AppSettings.$videoFormat)      private var videoFormat: VideoFormat
+    @AppStorage(AppSettings.$recordHDR)        private var recordHDR: Bool
     @AppStorage(AppSettings.$withAlpha)        private var withAlpha: Bool
     @AppStorage(AppSettings.$highlightMouse)   private var highlightMouse: Bool
     @AppStorage(AppSettings.$includeMenuBar)   private var includeMenuBar: Bool
@@ -71,6 +72,10 @@ struct RecordingSettings: View {
     @AppStorage(AppSettings.$hideSelf)         private var hideSelf: Bool
     @AppStorage(AppSettings.$hideCCenter)      private var hideCCenter: Bool
     @AppStorage(AppSettings.$preventSleep)     private var preventSleep: Bool
+
+    private var effectiveEncoder: Binding<Encoder> {
+        Binding(get: { (recordHDR || withAlpha) ? .h265 : encoder }, set: { encoder = $0 })
+    }
 
     var body: some View {
         Form {
@@ -80,21 +85,22 @@ struct RecordingSettings: View {
                     Text("MOV").tag(VideoFormat.mov)
                 }
                 .disabled(withAlpha)
-                Picker(selection: $encoder) {
+                Picker(selection: effectiveEncoder) {
                     Text("H.264").tag(Encoder.h264)
                     Text("H.265 (HEVC)").tag(Encoder.h265)
                 } label: {
                     RowLabel("Encoder", "H.265 makes files about half the size. H.264 plays on older devices.")
                 }
-                .disabled(withAlpha)
+                .disabled(recordHDR || withAlpha)
                 VideoQualityPicker()
                 FrameRatePicker()
                 ResolutionPicker()
                 CursorToggle()
                 HDRToggle()
                 Toggle(isOn: $withAlpha) {
-                    RowLabel("Record with Alpha Channel", "Keeps transparency. Uses H.265 in a MOV file.")
+                    RowLabel("Record with Alpha Channel", "Keeps transparency using H.265 in a MOV file. Not available with HDR.")
                 }
+                .disabled(recordHDR)
             }
             Section("On Screen") {
                 Toggle("Leave Holdfast's Own Windows Out", isOn: $hideSelf)
@@ -113,7 +119,14 @@ struct RecordingSettings: View {
             }
         }
         .onChange(of: withAlpha) { _, alpha in
-            if alpha { encoder = Encoder.h265; videoFormat = VideoFormat.mov }
+            if alpha {
+                encoder = .h265
+                videoFormat = .mov
+                if recordHDR { recordHDR = false }
+            }
+        }
+        .onChange(of: recordHDR) { _, hdr in
+            if hdr && withAlpha { withAlpha = false }
         }
         // A running recording starts or stops listening to the mouse, once the setting is stored
         .onChange(of: highlightMouse) { DispatchQueue.main.async { AppDelegate.shared.updateRecordingMouseMonitor() } }
@@ -136,9 +149,10 @@ struct ExcludedApps: View {
             Button("Add App…") { isShowingFilePicker = true }
                 .fileImporter(isPresented: $isShowingFilePicker, allowedContentTypes: [.application]) { result in
                     guard let url = try? result.get(), let bundle = Bundle(url: url), let appID = bundle.bundleIdentifier else {
-                        print("No application was chosen for the excluded apps")
                         return
                     }
+                    // Holdfast's own visibility is governed by "Leave Holdfast's Own Windows Out"
+                    guard appID != Bundle.main.bundleIdentifier else { return }
                     // Each app once, whatever name an earlier version stored it under
                     guard !apps.contains(where: { $0.bundleID == appID }) else { return }
                     store(apps + [AppInfo(bundleID: appID, displayName: bundle.appName)])
@@ -182,15 +196,15 @@ struct AudioSettings: View {
             }
             Section("Tracks") {
                 Toggle(isOn: $remuxAudio) {
-                    RowLabel("Mix Microphone into the Main Track", "After a recording, system audio and microphone are mixed into one audio track, which every player plays; an audio-only recording gets the mix as a file next to its .qma package. Off: a video keeps system audio and microphone as two audio tracks, and an audio-only recording is only its .qma package, which plays in Holdfast.")
+                    RowLabel("Mix Microphone into the Main Track", "Combines system audio and microphone into one track after recording; off keeps them as separate tracks (or a .qma package for audio-only).")
                 }
                 Toggle(isOn: $keepUnmixed) {
-                    RowLabel("Keep the Unmixed Recording", "After a video recording, the recording as it was written stays next to the final file as \"<name> (unmixed, N audio tracks)\": system audio and microphone, and with the process tap also screen capture's system audio, recorded as its backup, and the call tap's track. After a sound-only recording with the process tap, its system audio files stay next to the one made from them. The .qma package of an audio-only recording is always kept.")
+                    RowLabel("Keep the Unmixed Recording", "Keeps the original multi-track file (or separate system audio files) next to the final mix. Audio-only .qma packages are always kept.")
                 }
             }
             Section("Loudness") {
                 Toggle(isOn: $levelVoices) {
-                    RowLabel("Level Voices", "In the mixed file of a recording, video or audio-only, the other side of the call and your microphone are each brought to the same loudness, the one spoken content is usually played at, and a limiter keeps the sum from clipping. A .qma package plays in Holdfast at the same balance. The unmixed recording and the package's files keep everything as it was recorded.")
+                    RowLabel("Level Voices", "Balances call audio and your microphone to a steady spoken loudness with a peak limiter. Unmixed files stay as recorded.")
                 }
             }
             Section("Encoding") {
@@ -204,11 +218,14 @@ struct AudioSettings: View {
                     RowLabel("Format", "MP3 is for audio-only recordings and Opus needs a MOV file; otherwise the audio of a video is AAC.")
                 }
                 Picker("Quality", selection: $audioQuality) {
-                    if isLossless { Text("Lossless").tag(audioQuality) }
-                    Text("Normal (128 kbit/s)").tag(AudioQuality.normal)
-                    Text("Good (192 kbit/s)").tag(AudioQuality.good)
-                    Text("High (256 kbit/s)").tag(AudioQuality.high)
-                    Text("Extreme (320 kbit/s)").tag(AudioQuality.extreme)
+                    if isLossless {
+                        Text("Lossless").tag(audioQuality)
+                    } else {
+                        Text("Normal (128 kbit/s)").tag(AudioQuality.normal)
+                        Text("Good (192 kbit/s)").tag(AudioQuality.good)
+                        Text("High (256 kbit/s)").tag(AudioQuality.high)
+                        Text("Extreme (320 kbit/s)").tag(AudioQuality.extreme)
+                    }
                 }
                 .disabled(isLossless)
             }
@@ -262,14 +279,14 @@ struct OutputSettings: View {
                     Button("Open") { openLog() }
                         .accessibilityLabel("Open Recordings Log")
                 } label: {
-                    RowLabel("Recordings Log", "What happened to each recording: its start and stop, where it was saved, microphone switches and format changes, mute, track warnings, a summary of its microphone track, and every failure. Kept in ~/Library/Logs/Holdfast/recordings.log.")
+                    RowLabel("Recordings Log", "Records starts, stops, saved paths, device changes, warnings, and failures in ~/Library/Logs/Holdfast/recordings.log.")
                 }
             }
         }
     }
 
     private var exampleName: String {
-        let base = RecordingFileStore(directory: saveDirectory).newBase()
+        let base = RecordingFileStore.basePath(directory: "", prefix: RecordingFileStore.namePrefix, date: Date())
         return (base as NSString).lastPathComponent + "." + videoFormat.rawValue
     }
 
@@ -279,7 +296,16 @@ struct OutputSettings: View {
         openPanel.canChooseDirectories = true
         openPanel.canCreateDirectories = true
         openPanel.directoryURL = URL(fileURLWithPath: saveDirectory, isDirectory: true)
-        if openPanel.runModal() == .OK, let path = openPanel.urls.first?.path { saveDirectory = path }
+        let apply: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .OK, let path = openPanel.urls.first?.path {
+                saveDirectory = path
+            }
+        }
+        if let window = NSApp.keyWindow {
+            openPanel.beginSheetModal(for: window, completionHandler: apply)
+        } else {
+            openPanel.begin(completionHandler: apply)
+        }
     }
 
     /// The log, or its folder while nothing has been written yet
@@ -341,6 +367,11 @@ struct GeneralSettings: View {
                 Toggle(isOn: $showOnDock) {
                     RowLabel("Show in the Dock", "Off (the default): Holdfast has no Dock icon and lives in the menu bar. Its windows still come to the front when they open.")
                 }
+                if !showMenubar && !showOnDock {
+                    Label("With both off, the main panel opens whenever Holdfast is opened and includes a Quit button.", systemImage: "info.circle")
+                        .labelStyle(.titleAndIcon)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle(isOn: $openPanelAtLaunch) {
                     RowLabel("Open the Panel When Holdfast Opens", "Off: Holdfast opens in the menu bar only. The panel still opens from the menu bar item, the Open Main Panel shortcut, or by opening Holdfast again. With neither a menu bar item nor a Dock icon it always opens.")
                 }
@@ -366,7 +397,7 @@ struct GeneralSettings: View {
                 Picker(selection: $notifications) {
                     ForEach(Notifications.allCases, id: \.self) { Text($0.title).tag($0) }
                 } label: {
-                    RowLabel("Notifications", "A problem during a recording is notified once it has lasted 15 seconds, and then also shown on screen over every app; a shorter one only turns the menu bar item orange. Finished recordings are notified quietly, and only when no preview shows them. With None, problems are still shown in the menu bar and on screen.")
+                    RowLabel("Notifications", "Problems lasting 15 seconds are notified and shown on screen. Finished recordings notify quietly when no preview is shown.")
                 }
                 .help("Which notifications Holdfast posts")
             }
@@ -392,7 +423,7 @@ struct GeneralSettings: View {
                 NSApp.setActivationPolicy(.regular)
             } else {
                 NSApp.setActivationPolicy(.accessory)
-                NSApp.activate(ignoringOtherApps: true)
+                DispatchQueue.main.async { NSApp.activate() }
             }
         }
     }
@@ -414,10 +445,12 @@ struct GeneralSettings: View {
         if enabled && status == .requiresApproval {
             // Holdfast was switched off in Login Items once; only the user can switch it on there again. The error
             // register() throws for it says the same in fewer words, so this is the one message.
-            let answer = createAlert(level: .informational, title: "Launch at Login Needs Your Approval",
-                                     message: "Holdfast is switched off in System Settings → General → Login Items. Switch it on there to have it open at login.",
-                                     button1: "Open Login Items", button2: "Cancel").runInFront()
-            if answer == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+            UserNotice.onMainRunLoop {
+                let answer = createAlert(level: .informational, title: "Launch at Login Needs Your Approval",
+                                         message: "Holdfast is switched off in System Settings → General → Login Items. Switch it on there to have it open at login.",
+                                         button1: "Open Login Items", button2: "Cancel").runInFront()
+                if answer == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+            }
         } else if let failure {
             UserNotice.showAlertLater(title: enabled ? "Launch at Login Not Turned On" : "Launch at Login Not Turned Off", message: failure.localizedDescription)
         }

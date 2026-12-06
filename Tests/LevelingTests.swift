@@ -443,4 +443,20 @@ func levelingTests() async {
             expectClose(TestLoudness.loudness(mixed, from: 6, to: 12), level ? -16 : -14, within: 1, "the microphone in the recovered mix")
         }
     }
+
+    await test("Loudness & Limiter: NaN and ±Inf samples are sanitized without poisoning output or measurements") {
+        var corrupted = TestLoudness.sine(seconds: 4, level: -20)
+        corrupted[48000 * 2] = .nan
+        corrupted[48000 * 2 + 1] = .infinity
+        corrupted[96000 * 2] = -.infinity
+        let reading = TestLoudness.reading(corrupted)
+        let lufs = try require(reading.loudness, "loudness remains measurable after NaN/Inf")
+        expect(lufs.isFinite, "loudness is finite: \(lufs)")
+        expectClose(lufs, -20, within: 0.3, "corrupt samples did not poison biquad filters")
+
+        let (limited, limiter) = TestLoudness.limited(corrupted)
+        expect(limited.allSatisfy(\.isFinite), "limiter output contains no NaN or Inf")
+        expect(limiter.reduction.isFinite, "limiter reduction is finite: \(limiter.reduction)")
+        expect(TestLoudness.peak(limited) <= Float(PeakLimiter.ceiling) * 1.000001, "output stays under ceiling")
+    }
 }

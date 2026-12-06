@@ -91,10 +91,33 @@ func recordApart(_ folder: String, seconds: Double, sound: TestSound, tapDead: (
     return run
 }
 
+/// Loads audio tracks synchronously via the non-deprecated async `loadTracks` API (for sync test helpers)
+func loadAudioTracksSync(_ asset: AVURLAsset) throws -> [AVAssetTrack] {
+    final class Box: @unchecked Sendable {
+        var result: Result<[AVAssetTrack], Error>?
+    }
+    let box = Box()
+    let done = DispatchSemaphore(value: 0)
+    Task.detached {
+        do {
+            box.result = .success(try await asset.loadTracks(withMediaType: .audio))
+        } catch {
+            box.result = .failure(error)
+        }
+        done.signal()
+    }
+    done.wait()
+    switch box.result {
+    case .success(let tracks): return tracks.sorted { $0.trackID < $1.trackID }
+    case .failure(let error): throw error
+    case nil: throw TestError("failed to load audio tracks")
+    }
+}
+
 /// An audio track of a movie as one channel (the mean of its two), each buffer at its own time
 func monoTrack(_ url: URL, track index: Int) throws -> [Float] {
     let asset = AVURLAsset(url: url)
-    let tracks = asset.tracks(withMediaType: .audio).sorted { $0.trackID < $1.trackID }
+    let tracks = try loadAudioTracksSync(asset)
     guard index < tracks.count else { throw TestError("no audio track \(index)") }
     let reader = try AVAssetReader(asset: asset)
     let output = AVAssetReaderTrackOutput(track: tracks[index], outputSettings: [

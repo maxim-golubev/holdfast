@@ -34,10 +34,10 @@ enum ScreenContent {
                         return
                     }
                     // The caller goes on with the list it has; a start that needs what is missing says so
-                    print("Failed to fetch the screens and windows: \(error.localizedDescription)")
+                    RecLog.write("Failed to fetch the screens and windows: \(error.localizedDescription)")
                 } else {
                     availableContent = content
-                    if content?.displays.isEmpty != false { print("There needs to be at least one display connected!") }
+                    if content?.displays.isEmpty != false { RecLog.write("There needs to be at least one display connected") }
                 }
                 completion()
             }

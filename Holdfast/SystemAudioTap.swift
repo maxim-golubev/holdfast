@@ -32,6 +32,8 @@ protocol TapHardware {
     func builtInOutputDevice() -> TapOutputDevice?
     /// Whether the device with this UID is connected and alive
     func isAlive(deviceUID: String) -> Bool
+    /// Whether `device` is alive (`kAudioDevicePropertyDeviceIsAlive`)
+    func isAlive(_ device: AudioObjectID) -> Bool
     /// A private global stereo tap of every process but `excluded`, which leaves what it taps audible
     func createTap(excluding excluded: [AudioObjectID]) throws -> (id: AudioObjectID, uid: String)
     /// `kAudioTapPropertyFormat`
@@ -54,8 +56,9 @@ protocol TapHardware {
     func destroyIOProc(_ device: AudioObjectID, _ proc: AudioDeviceIOProcID) -> OSStatus
     func destroyAggregateDevice(_ device: AudioObjectID) -> OSStatus
     func destroyTap(_ tap: AudioObjectID) -> OSStatus
-    /// Calls `changed` on `queue` when one of `selectors` of `object` changes; nil when it cannot be watched
-    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue, _ changed: @escaping () -> Void) -> TapListener?
+    /// Calls `changed` on `queue` (or synchronously on Core Audio's listener thread when `queue` is nil) when one of
+    /// `selectors` of `object` changes; nil when it cannot be watched
+    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue?, _ changed: @escaping () -> Void) -> TapListener?
     func unwatch(_ listener: TapListener)
     /// The audio process objects of `avconferenced`, the system process that plays FaceTime calls and phone calls
     /// taken on the Mac; empty while it has none (a process gets one when it uses audio)
@@ -65,6 +68,7 @@ protocol TapHardware {
 }
 
 extension TapHardware {
+    func isAlive(_ device: AudioObjectID) -> Bool { true }
     func inputDelay(_ device: AudioObjectID) -> TapInputDelay? { nil }
     func callProcessObjects() -> [AudioObjectID] { [] }
     func createCallTap(of processes: [AudioObjectID]) throws -> (id: AudioObjectID, uid: String) {
@@ -200,6 +204,7 @@ final class SystemAudioTap: SystemAudioTapping {
     /// What the IOProc delivers: the tap's format at the rate of the aggregate device
     let format: AudioStreamBasicDescription
     private let hardware: TapHardware
+    private let logName: String
     private let tap: AudioObjectID
     private let aggregate: AudioObjectID
     private let proc: AudioDeviceIOProcID
@@ -212,7 +217,9 @@ final class SystemAudioTap: SystemAudioTapping {
     final class Gate: Sendable {
         private let closed = Atomic<Bool>(false)
         var isOpen: Bool { !closed.load(ordering: .acquiring) }
-        func close() { closed.store(true, ordering: .releasing) }
+        /// Closes the gate. Returns true on the first transition from open to closed.
+        @discardableResult
+        func close() -> Bool { !closed.exchange(true, ordering: .acquiringAndReleasing) }
     }
 
     /// Builds the tap clocked as `clock` says and starts it: a tap of everything the Mac plays but Holdfast itself,
@@ -220,9 +227,11 @@ final class SystemAudioTap: SystemAudioTapping {
     /// IO thread; `outputChanged` is called when the rate changes or the clock's device goes away (AirPods switching
     /// to their call mode change their rate), which the tap must be rebuilt for. Throws, with everything it created
     /// destroyed again, when any step fails.
-    init(hardware: TapHardware, clock: TapClock, processes: [AudioObjectID]? = nil, queue: DispatchQueue,
+    init(hardware: TapHardware, clock: TapClock, processes: [AudioObjectID]? = nil, logName: String? = nil, queue: DispatchQueue,
          deliver: @escaping (CMSampleBuffer) -> Void, outputChanged: @escaping () -> Void) throws {
         self.hardware = hardware
+        let logName = logName ?? (processes == nil ? "System audio tap" : "Call audio tap")
+        self.logName = logName
         let gate = Gate()
         let own = hardware.ownProcessObject()
         let clockDevice: TapOutputDevice?
@@ -243,6 +252,7 @@ final class SystemAudioTap: SystemAudioTapping {
             return error
         }
         let format: AudioStreamBasicDescription
+        let clockRate: Double?
         let aggregate: AudioObjectID
         let proc: AudioDeviceIOProcID
         do {
@@ -251,8 +261,9 @@ final class SystemAudioTap: SystemAudioTapping {
             aggregate = try hardware.createAggregateDevice(name: SystemAudioTap.deviceName, uid: uid, mainUID: clockDevice?.uid, tapUID: tap.uid)
             undo.append { _ = hardware.destroyAggregateDevice(aggregate) }
             format = try SystemAudioBuffers.ioFormat(tap: tapFormat, deviceRate: hardware.nominalSampleRate(aggregate))
+            clockRate = clockDevice.flatMap { hardware.nominalSampleRate($0.id) }
             if format.mSampleRate != tapFormat.mSampleRate {
-                RecLog.write("System audio tap: the tap's format is \(Int(tapFormat.mSampleRate)) Hz, the device's \(Int(format.mSampleRate)) Hz; the device's rate is used")
+                RecLog.write("\(logName): the tap's format is \(Int(tapFormat.mSampleRate)) Hz, the device's \(Int(format.mSampleRate)) Hz; the device's rate is used")
             }
             let description = try SystemAudioBuffers.formatDescription(format)
             proc = try hardware.createIOProc(aggregate) { _, input, _, output, _ in
@@ -268,12 +279,12 @@ final class SystemAudioTap: SystemAudioTapping {
                 deliver(sample)
             }
             undo.append { _ = hardware.destroyIOProc(aggregate, proc) }
-            SystemAudioTap.useTapStreamOnly(hardware, aggregate, proc)
+            SystemAudioTap.useTapStreamOnly(hardware, aggregate, proc, logName: logName)
             try hardware.startDevice(aggregate, proc)
             // What the device itself says its input is late by, to be held against what the mix measures between
             // the tap's audio and the backup's (`SystemAudioAlignment`)
             if let delay = hardware.inputDelay(aggregate) {
-                RecLog.write("System audio tap: its device reports " + delay.text(rate: hardware.nominalSampleRate(aggregate)))
+                RecLog.write("\(logName): its device reports " + delay.text(rate: hardware.nominalSampleRate(aggregate)))
             }
         } catch {
             throw fail(error)
@@ -285,23 +296,25 @@ final class SystemAudioTap: SystemAudioTapping {
         self.aggregate = aggregate
         self.proc = proc
         // Only a real change is passed on: a notification that changed nothing must not rebuild the tap, which would
-        // notify again. A real one stops the buffers at once, not only once the rebuild comes: AirPods switching to
-        // their call mode deliver at half the rate, which `format` would label as the old one (double speed).
-        let aggregateRate = hardware.nominalSampleRate(aggregate)
-        let clockRate = clockDevice.flatMap { hardware.nominalSampleRate($0.id) }
+        // notify again. Use `format.mSampleRate` (not a post-start re-read) so a rate change during `startDevice` is
+        // always caught, check alive status on both `aggregate` and `clockDevice`, and close `gate` synchronously inside
+        // Core Audio's listener callback before `outputChanged` hops to `control`.
+        let aggregateRate = format.mSampleRate
         let changed = {
             let rateChanged = { (device: AudioObjectID, built: Double?) -> Bool in
                 guard let now = hardware.nominalSampleRate(device), let built else { return false }
                 return now != built
             }
-            let gone = clockDevice.map { !hardware.isAlive(deviceUID: $0.uid) } ?? false
-            if rateChanged(aggregate, aggregateRate) || clockDevice.map({ rateChanged($0.id, clockRate) }) == true || gone {
-                gate.close()
-                outputChanged()
+            let aggregateGone = !hardware.isAlive(aggregate)
+            let clockGone = clockDevice.map { !hardware.isAlive(deviceUID: $0.uid) } ?? false
+            if rateChanged(aggregate, aggregateRate) || clockDevice.map({ rateChanged($0.id, clockRate) }) == true || aggregateGone || clockGone {
+                if gate.close() { outputChanged() }
             }
         }
         let selectors = [kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyDeviceIsAlive]
-        listeners = ([aggregate] + (clockDevice.map { [$0.id] } ?? [])).compactMap { hardware.watch($0, selectors, queue: queue, changed) }
+        listeners = ([aggregate] + (clockDevice.map { [$0.id] } ?? [])).compactMap { hardware.watch($0, selectors, queue: nil, changed) }
+        // Catch any sample-rate change or device death that happened between building `format` and installing listeners
+        changed()
     }
 
     /// Which of the aggregate device's streams its IOProc uses: of the input streams only the last, the tap's (the
@@ -314,14 +327,14 @@ final class SystemAudioTap: SystemAudioTapping {
     /// only the clock. Its input, the microphone of a headset or AirPods, is then not opened: an open microphone puts
     /// Bluetooth headphones in their narrowband call mode, for what the user hears too, and shows Holdfast as using
     /// the microphone. A failure is logged and the tap is used all the same.
-    private static func useTapStreamOnly(_ hardware: TapHardware, _ aggregate: AudioObjectID, _ proc: AudioDeviceIOProcID) {
+    private static func useTapStreamOnly(_ hardware: TapHardware, _ aggregate: AudioObjectID, _ proc: AudioDeviceIOProcID, logName: String) {
         for input in [true, false] {
             do {
                 let streams = try hardware.streamCount(aggregate, input: input)
                 guard streams > 0 else { continue }
                 try hardware.setStreamUsage(aggregate, proc, input: input, streamUsage(streams: streams, input: input))
             } catch {
-                RecLog.write("System audio tap: the output device's own \(input ? "input" : "output") streams stay on: \(error.localizedDescription)")
+                RecLog.write("\(logName): the output device's own \(input ? "input" : "output") streams stay on: \(error.localizedDescription)")
             }
         }
     }
@@ -350,7 +363,7 @@ final class SystemAudioTap: SystemAudioTapping {
         ]
         for (step, call) in steps {
             let status = call()
-            if status != noErr { RecLog.write("System audio tap: \(step) failed (\(SystemAudioTapError.code(status)))") }
+            if status != noErr { RecLog.write("\(logName): \(step) failed (\(SystemAudioTapError.code(status)))") }
         }
     }
 }
@@ -448,7 +461,7 @@ enum SystemAudioBuffers {
     /// (an AudioBufferList as well only when the list has other streams in front of the tap's), and does not wait.
     static func sampleBuffer(from list: UnsafePointer<AudioBufferList>, format: AudioStreamBasicDescription,
                              description: CMAudioFormatDescription, at pts: CMTime) -> CMSampleBuffer? {
-        guard pts.isValid, format.mSampleRate > 0, let frames = frames(in: list, format: format) else { return nil }
+        guard pts.isNumeric, format.mSampleRate > 0, let frames = frames(in: list, format: format) else { return nil }
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(format.mSampleRate.rounded())),
                                         presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         var created: CMSampleBuffer?
@@ -490,6 +503,7 @@ final class SystemAudioConverter {
     /// Where the next converted buffer starts, and where the next input buffer is expected
     private var nextOutput = CMTime.invalid
     private var nextInput = CMTime.invalid
+    private var errorLogged = false
 
     init?() {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: SystemAudioConverter.sampleRate, channels: 2) else { return nil }
@@ -503,12 +517,66 @@ final class SystemAudioConverter {
             && format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
     }
 
+    /// Whether buffers in `format` are 48 kHz stereo float32 interleaved (the common tap format), which can be
+    /// deinterleaved directly without `AVAudioConverter`.
+    static func isInterleaved48kStereoFloat(_ format: AudioStreamBasicDescription) -> Bool {
+        return format.mFormatID == kAudioFormatLinearPCM && format.mSampleRate == sampleRate && format.mChannelsPerFrame == 2
+            && format.mBitsPerChannel == 32 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+            && format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
+    }
+
     /// Forgets the timeline and the resampler's state: the next buffer comes from another device
     func reset() {
         converter = nil
         inputFormat = nil
         nextOutput = .invalid
         nextInput = .invalid
+        errorLogged = false
+    }
+
+    private func deinterleaveStereoFloat(_ sampleBuffer: CMSampleBuffer, at pts: CMTime) -> CMSampleBuffer? {
+        let frames = sampleBuffer.numSamples
+        guard frames > 0, frames <= Int(UInt32.max) else { return nil }
+        let frameCount = AVAudioFrameCount(frames)
+        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCount),
+              let channels = output.floatChannelData else { return nil }
+        output.frameLength = frameCount
+        let left = channels[0]
+        let right = channels[1]
+        let copied: Bool = (try? sampleBuffer.withAudioBufferList { list, _ -> Bool in
+            guard let part = list.first, let raw = part.mData else { return false }
+            let expectedBytes = frames * 2 * MemoryLayout<Float>.size
+            guard Int(part.mDataByteSize) >= expectedBytes else { return false }
+            let src = raw.assumingMemoryBound(to: Float.self)
+            for i in 0..<frames {
+                left[i] = src[i * 2]
+                right[i] = src[i * 2 + 1]
+            }
+            return true
+        }) ?? false
+        guard copied else { return nil }
+        return AudioSilence.sampleBuffer(from: output, description: outputFormat.formatDescription, at: pts)
+    }
+
+    private static func audioFormat(from description: CMAudioFormatDescription, asbd: AudioStreamBasicDescription) -> AVAudioFormat? {
+        let direct = AVAudioFormat(cmAudioFormatDescription: description)
+        if direct.sampleRate > 0, direct.channelCount > 0 { return direct }
+        var copy = asbd
+        guard copy.mSampleRate > 0, copy.mChannelsPerFrame > 0 else { return nil }
+        if copy.mChannelsPerFrame > 2 {
+            guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | copy.mChannelsPerFrame) else { return nil }
+            return AVAudioFormat(streamDescription: &copy, channelLayout: layout)
+        }
+        return AVAudioFormat(streamDescription: &copy)
+    }
+
+    private static func configureChannelMap(of converter: AVAudioConverter, input: AVAudioFormat, output: AVAudioFormat) {
+        let map = converter.channelMap
+        let needsMap = map.isEmpty || map.allSatisfy { $0.intValue < 0 } || (input.channelCount > 2 && map.contains { $0.intValue < 0 })
+        guard needsMap, input.channelCount > 0, output.channelCount > 0 else { return }
+        let inCh = Int(input.channelCount)
+        let outCh = Int(output.channelCount)
+        converter.channelMap = (0..<outCh).map { NSNumber(value: $0 < inCh ? $0 : 0) }
     }
 
     /// The buffer in the delivered format, nil when there is nothing to hand on yet (a resampler that is filling up)
@@ -516,29 +584,37 @@ final class SystemAudioConverter {
     func convert(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer? {
         guard let description = sampleBuffer.formatDescription, let asbd = description.audioStreamBasicDescription else { return nil }
         let pts = sampleBuffer.presentationTimeStamp
-        guard pts.isValid else { return nil }
+        guard pts.isNumeric else { return nil }
         if SystemAudioConverter.isDelivered(as: asbd) {
             reset()
             return sampleBuffer
         }
-        let format = AVAudioFormat(cmAudioFormatDescription: description)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return nil }
+        if SystemAudioConverter.isInterleaved48kStereoFloat(asbd) {
+            reset()
+            return deinterleaveStereoFloat(sampleBuffer, at: pts)
+        }
+        guard let format = SystemAudioConverter.audioFormat(from: description, asbd: asbd) else { return nil }
         if converter == nil || inputFormat != format {
-            converter = AVAudioConverter(from: format, to: outputFormat)
+            let created = AVAudioConverter(from: format, to: outputFormat)
+            if let created {
+                SystemAudioConverter.configureChannelMap(of: created, input: format, output: outputFormat)
+            }
+            converter = created
             inputFormat = format
             nextOutput = .invalid
             nextInput = .invalid
         }
         guard let converter = converter else { return nil }
         let inputFrames = sampleBuffer.numSamples
-        let follows = nextInput.isValid && abs(CMTimeGetSeconds(CMTimeSubtract(pts, nextInput))) <= SystemAudioConverter.tolerance
+        let follows = nextInput.isNumeric && abs(CMTimeGetSeconds(CMTimeSubtract(pts, nextInput))) <= SystemAudioConverter.tolerance
         if !follows { converter.reset() }
         nextInput = CMTimeAdd(pts, CMTime(value: CMTimeValue(inputFrames), timescale: CMTimeScale(format.sampleRate.rounded())))
         var start = pts
-        if follows, nextOutput.isValid, abs(CMTimeGetSeconds(CMTimeSubtract(nextOutput, pts))) <= SystemAudioConverter.tolerance {
+        if follows, nextOutput.isNumeric, abs(CMTimeGetSeconds(CMTimeSubtract(nextOutput, pts))) <= SystemAudioConverter.tolerance {
             start = nextOutput
         }
         let outputRate = SystemAudioConverter.sampleRate
+        var conversionFailed = false
         let converted = try? sampleBuffer.withAudioBufferList { list, _ -> AVAudioPCMBuffer? in
             guard let input = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: list.unsafePointer) else { return nil }
             let capacity = AVAudioFrameCount((Double(input.frameLength) * outputRate / format.sampleRate).rounded(.up)) + 1024
@@ -555,9 +631,22 @@ final class SystemAudioConverter {
                 inputStatus.pointee = .haveData
                 return input
             }
-            return status == .error ? nil : output
+            if status == .error {
+                conversionFailed = true
+                if !errorLogged {
+                    errorLogged = true
+                    RecLog.write("System audio conversion failed: \(String(describing: error))")
+                }
+                return nil
+            }
+            return output
+        }
+        if conversionFailed {
+            self.converter = nil
+            return nil
         }
         guard let output = converted else { return nil }
+        errorLogged = false
         nextOutput = start
         guard output.frameLength > 0,
               let buffer = AudioSilence.sampleBuffer(from: output, description: outputFormat.formatDescription, at: start) else { return nil }
@@ -615,16 +704,22 @@ struct CoreAudioTapHardware: TapHardware {
         guard AudioObjectGetPropertyDataSize(CoreAudioTapHardware.system, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
         var devices = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
         guard AudioObjectGetPropertyData(CoreAudioTapHardware.system, &address, 0, nil, &size, &devices) == noErr else { return nil }
+        let count = min(devices.count, Int(size) / MemoryLayout<AudioObjectID>.size)
         var found = [TapOutputDevice]()
-        for device in devices {
+        for device in devices.prefix(count) {
             var transport: UInt32 = 0
             guard CoreAudioTapHardware.read(device, kAudioDevicePropertyTransportType, &transport) == noErr, transport == kAudioDeviceTransportTypeBuiltIn,
                   ((try? streamCount(device, input: false)) ?? 0) > 0,
-                  let uid = CoreAudioTapHardware.string(device, kAudioDevicePropertyDeviceUID), isAlive(deviceUID: uid) else { continue }
+                  let uid = CoreAudioTapHardware.string(device, kAudioDevicePropertyDeviceUID), isAlive(device) else { continue }
             found.append(TapOutputDevice(id: device, uid: uid, name: CoreAudioTapHardware.string(device, kAudioObjectPropertyName) ?? uid))
         }
         // The speakers rather than a headphone jack, which comes and goes with the headphones
         return found.first { $0.uid.localizedCaseInsensitiveContains("speaker") } ?? found.first { $0.name.localizedCaseInsensitiveContains("speaker") } ?? found.first
+    }
+
+    func isAlive(_ device: AudioObjectID) -> Bool {
+        var alive: UInt32 = 0
+        return CoreAudioTapHardware.read(device, kAudioDevicePropertyDeviceIsAlive, &alive) == noErr && alive != 0
     }
 
     func isAlive(deviceUID: String) -> Bool {
@@ -636,8 +731,7 @@ struct CoreAudioTapHardware: TapHardware {
             AudioObjectGetPropertyData(CoreAudioTapHardware.system, &address, UInt32(MemoryLayout<CFString>.size), pointer, &size, &device)
         }
         guard status == noErr, device != AudioObjectID(kAudioObjectUnknown) else { return false }
-        var alive: UInt32 = 0
-        return CoreAudioTapHardware.read(device, kAudioDevicePropertyDeviceIsAlive, &alive) == noErr && alive != 0
+        return isAlive(device)
     }
 
     func createTap(excluding excluded: [AudioObjectID]) throws -> (id: AudioObjectID, uid: String) {
@@ -740,8 +834,11 @@ struct CoreAudioTapHardware: TapHardware {
         var stream: UInt32 = 0
         if AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 {
             var streams = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
-            if AudioObjectGetPropertyData(device, &address, 0, nil, &size, &streams) == noErr, let last = streams.last {
-                stream = frames(last, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal) ?? 0
+            if AudioObjectGetPropertyData(device, &address, 0, nil, &size, &streams) == noErr {
+                let count = min(streams.count, Int(size) / MemoryLayout<AudioStreamID>.size)
+                if let last = streams.prefix(count).last {
+                    stream = frames(last, kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal) ?? 0
+                }
             }
         }
         return TapInputDelay(latency: latency, safetyOffset: safety, streamLatency: stream, bufferFrames: buffer)
@@ -816,9 +913,9 @@ struct CoreAudioTapHardware: TapHardware {
     private final class ListenerTable: @unchecked Sendable {
         private let lock = NSLock()
         private var next: UInt = 1
-        private var entries = [UInt: (queue: DispatchQueue, changed: () -> Void)]()
+        private var entries = [UInt: (queue: DispatchQueue?, changed: () -> Void)]()
 
-        func add(queue: DispatchQueue, _ changed: @escaping () -> Void) -> UInt {
+        func add(queue: DispatchQueue?, _ changed: @escaping () -> Void) -> UInt {
             lock.lock(); defer { lock.unlock() }
             let token = next
             next += 1
@@ -831,12 +928,17 @@ struct CoreAudioTapHardware: TapHardware {
             entries[token] = nil
         }
 
-        /// Passes the change on to the queue the listener was installed with
+        /// Passes the change on to the queue the listener was installed with, or synchronously when `queue` is nil
         func notify(_ token: UInt) {
             lock.lock()
             let entry = entries[token]
             lock.unlock()
-            if let entry { entry.queue.async(execute: entry.changed) }
+            guard let entry else { return }
+            if let queue = entry.queue {
+                queue.async(execute: entry.changed)
+            } else {
+                entry.changed()
+            }
         }
     }
 
@@ -848,7 +950,7 @@ struct CoreAudioTapHardware: TapHardware {
         return noErr
     }
 
-    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue, _ changed: @escaping () -> Void) -> TapListener? {
+    func watch(_ object: AudioObjectID, _ selectors: [AudioObjectPropertySelector], queue: DispatchQueue?, _ changed: @escaping () -> Void) -> TapListener? {
         let token = CoreAudioTapHardware.listeners.add(queue: queue, changed)
         var addresses = [AudioObjectPropertyAddress]()
         for selector in selectors {
@@ -857,7 +959,7 @@ struct CoreAudioTapHardware: TapHardware {
             if status == noErr {
                 addresses.append(address)
             } else {
-                RecLog.write("System audio tap: cannot watch property \(SystemAudioTapError.code(Int32(bitPattern: selector))) (\(SystemAudioTapError.code(status)))")
+                RecLog.write("Audio tap: cannot watch property \(SystemAudioTapError.code(Int32(bitPattern: selector))) (\(SystemAudioTapError.code(status)))")
             }
         }
         guard !addresses.isEmpty else {
@@ -873,7 +975,7 @@ struct CoreAudioTapHardware: TapHardware {
         for var address in listener.addresses {
             let status = AudioObjectRemovePropertyListener(listener.object, &address, CoreAudioTapHardware.listenerProc, UnsafeMutableRawPointer(bitPattern: listener.token))
             if status != noErr {
-                RecLog.write("System audio tap: a listener for property \(SystemAudioTapError.code(Int32(bitPattern: address.mSelector))) could not be removed (\(SystemAudioTapError.code(status)))")
+                RecLog.write("Audio tap: a listener for property \(SystemAudioTapError.code(Int32(bitPattern: address.mSelector))) could not be removed (\(SystemAudioTapError.code(status)))")
             }
         }
     }

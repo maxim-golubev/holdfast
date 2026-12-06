@@ -38,7 +38,8 @@ enum DiskSpace {
     /// that fit. Volumes that do not report this figure report zero for it, so the larger of the two is used.
     /// Nil when neither can be determined.
     static func available(at path: String) -> Int64? {
-        guard let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else { return nil }
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else { return nil }
         return usable(important: values.volumeAvailableCapacityForImportantUsage, free: values.volumeAvailableCapacity.map { Int64($0) })
     }
 
@@ -58,9 +59,11 @@ enum DiskSpace {
         return free < stopMinimum
     }
 
-    /// Whether a second file of `size` bytes fits with `reserve` to spare
+    /// Whether a second file of `size` bytes fits with `reserve` to spare (overflow-safe)
     static func hasRoom(forCopyOf size: Int64, free: Int64, reserve: Int64 = stopMinimum) -> Bool {
-        return free > size + reserve
+        guard size >= 0, reserve >= 0 else { return free > 0 }
+        guard free >= reserve else { return false }
+        return free - reserve > size
     }
 
     static func formatted(_ bytes: Int64) -> String {
@@ -118,11 +121,14 @@ enum DiskSpace {
             return (String(cString: buffer) as NSString).deletingLastPathComponent
         }
 
-        /// Whether the file has no name left: it was deleted, or its folder was, while it was open. Its data goes
-        /// when it is closed.
+        /// Whether the file has no name left (deleted with or without its folder) or its volume disappeared
+        /// (`ENXIO`/`EIO`/`ESTALE`). Its data goes when it is closed.
         var isDeleted: Bool {
             var info = stat()
-            return fstat(descriptor, &info) == 0 && info.st_nlink == 0
+            if fstat(descriptor, &info) == 0 {
+                return info.st_nlink == 0
+            }
+            return errno == ENXIO || errno == EIO || errno == ESTALE
         }
     }
 
@@ -157,6 +163,8 @@ enum DiskSpace {
             RunLoop.main.add(poll, forMode: .common)
             timer = poll
         }
+
+        deinit { cancel() }
 
         func cancel() {
             timer?.invalidate()

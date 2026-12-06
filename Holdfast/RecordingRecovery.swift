@@ -54,11 +54,18 @@ final class RecordingRecovery {
         for folder in [current] + remembered {
             let path = RecordingFolders.standard(folder)
             guard !path.isEmpty, seen.insert(path).inserted else { continue }
-            var isDirectory: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory)
-            guard exists, isDirectory.boolValue else {
-                // Gone, or a file now; a volume that is merely not connected may come back with its leftovers
-                if known.contains(path) && (exists || !RecordingFolders.volumeIsAway(path)) { search.forget.append(path) }
+            var st = stat()
+            if stat(folder, &st) != 0 {
+                let err = errno
+                // Only forget when definitely gone (ENOENT/ENOTDIR), never on permission errors (EACCES/EPERM, e.g. TCC)
+                if (err == ENOENT || err == ENOTDIR) && known.contains(path) && !RecordingFolders.volumeIsAway(path) {
+                    search.forget.append(path)
+                }
+                continue
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                // Replaced by a regular file
+                if known.contains(path) { search.forget.append(path) }
                 continue
             }
             guard let leftovers = RecordingFileStore(directory: folder).leftoversIfReadable() else { continue }
@@ -83,11 +90,15 @@ final class RecordingRecovery {
         guard !isRunning, instances.count <= 1 else { return }
         let search = RecordingRecovery.search(current: directory, remembered: remembered)
         if !search.forget.isEmpty { forget(search.forget) }
+        // Remove orphaned .tap-alive.txt / .call-alive.txt left behind when no matching .recording./.mixing. remains
+        for folder in Set(([directory] + remembered).map(RecordingFolders.standard)) where !folder.isEmpty {
+            RecordingRecovery.cleanOrphanedSpans(in: folder)
+        }
         let folders = search.found
         let found = folders.flatMap(\.leftovers)
         guard !found.isEmpty else { return }
         // The settings such a recording was started with are not known any more, so the mix uses the current ones
-        let settings = Dictionary(found.filter { !$0.isAudio }.map { ($0.ending, MovieWriter.audioSettings(videoFormat: $0.ending.lowercased())) }, uniquingKeysWith: { first, _ in first })
+        let settings = Dictionary(found.filter { !$0.isAudio }.map { ($0.ending.lowercased(), MovieWriter.audioSettings(videoFormat: $0.ending.lowercased())) }, uniquingKeysWith: { first, _ in first })
         isRunning = true
         runningChanged()
         // A token of its own, like every recording's (`SleepAssertion`): a recording may run meanwhile
@@ -126,10 +137,19 @@ final class RecordingRecovery {
         var cleared = [String]()
         for folder in folders {
             let lines = await recover(folder.leftovers, audioSettings: audioSettings, separateMicrophone: separateMicrophone, levelVoices: levelVoices, progress: progress)
+            cleanOrphanedSpans(in: folder.path)
             sections.append(String(format: "Found in %@ from an earlier run of Holdfast that did not end normally:", folder.path) + "\n\n" + lines.joined(separator: "\n\n"))
             if RecordingFileStore(directory: folder.path).leftoversIfReadable()?.isEmpty == true { cleared.append(RecordingFolders.standard(folder.path)) }
         }
         return (sections.joined(separator: "\n\n"), cleared)
+    }
+
+    /// Removes orphaned `.tap-alive.txt` / `.call-alive.txt` files in `directory` that have no matching unfinished
+    /// recording or mix left beside them.
+    nonisolated static func cleanOrphanedSpans(in directory: String) {
+        for url in RecordingFileStore(directory: directory).orphanedSpans() {
+            RecordingFileStore.removeTapSpans(url)
+        }
     }
 
     /// Deals with every leftover and returns one paragraph about each for the report. What an interrupted mix or
@@ -140,28 +160,53 @@ final class RecordingRecovery {
     /// `levelVoices` mixes with "Level Voices", as the setting is now.
     nonisolated static func recover(_ found: [RecordingFileStore.Leftover], audioSettings: [String: [String: Any]], separateMicrophone: Bool = false,
                                     levelVoices: Bool = false, progress: @escaping (Double) -> Void) async -> [String] {
+        let normalizedSettings = Dictionary(audioSettings.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { first, _ in first })
         var lines = [String]()
         for leftover in found where leftover.isMix {
             lines.append(rename(leftover, RecoveryNames.incompleteMix, "\"%@\" is what an interrupted audio mix or MP3 conversion had written. The recording it was made from is kept separately; this file can be deleted."))
         }
         for leftover in found where !leftover.isMix {
+            let isTemporary = leftover.url.deletingPathExtension().pathExtension == RecordingFileStore.rawMarker
             if leftover.isAudio {
                 lines.append(await recoverAudio(leftover))
             } else {
-                lines.append(await recover(leftover, audioSettings: audioSettings[leftover.ending] ?? [:], separateMicrophone: separateMicrophone, levelVoices: levelVoices, progress: progress))
+                lines.append(await recover(leftover, audioSettings: normalizedSettings[leftover.ending.lowercased()] ?? [:], separateMicrophone: separateMicrophone, levelVoices: levelVoices, progress: progress))
             }
-            // Its final names are given: the taps' spans next to it have served
-            RecordingFileStore.removeTapSpans(RecordingFileStore.tapSpansURL(base: leftover.base))
-            RecordingFileStore.removeTapSpans(RecordingFileStore.callSpansURL(base: leftover.base))
+            // Only remove spans if the leftover moved off `.recording.` (or finished its in-place package merge cleanup)
+            // and no unmerged backup file remains for this base
+            let movedOffTemporary = isTemporary ? !FileManager.default.fileExists(atPath: leftover.url.path) : RecordingFileStore.packageStagingFiles(in: leftover.url).isEmpty
+            if movedOffTemporary && !hasUnmergedBackup(for: leftover) {
+                RecordingFileStore.removeTapSpans(RecordingFileStore.tapSpansURL(base: leftover.base))
+                RecordingFileStore.removeTapSpans(RecordingFileStore.callSpansURL(base: leftover.base))
+            }
         }
-        // An interrupted merge or conversion of a sound-only recording leaves only its staged file: the recording
-        // it was made from has its final name already, and its spans have nothing left to serve. Last, so the mix
-        // of a video above still had them.
+        // Remove spans for interrupted mixes only when no `.recording.` file or unmerged backup remains for that base
         for leftover in found where leftover.isMix {
-            RecordingFileStore.removeTapSpans(RecordingFileStore.tapSpansURL(base: leftover.base))
-            RecordingFileStore.removeTapSpans(RecordingFileStore.callSpansURL(base: leftover.base))
+            let folder = leftover.url.deletingLastPathComponent().path
+            let store = RecordingFileStore(directory: folder)
+            let orphaned = Set(store.orphanedSpans().map(\.standardizedFileURL))
+            for spans in [RecordingFileStore.tapSpansURL(base: leftover.base), RecordingFileStore.callSpansURL(base: leftover.base)] {
+                if orphaned.contains(spans.standardizedFileURL) && !hasUnmergedBackup(for: leftover) {
+                    RecordingFileStore.removeTapSpans(spans)
+                }
+            }
         }
         return lines
+    }
+
+    /// Whether an unmerged separate system-audio backup file still sits beside `leftover`
+    private nonisolated static func hasUnmergedBackup(for leftover: RecordingFileStore.Leftover) -> Bool {
+        guard leftover.isAudio else { return false }
+        let manager = FileManager.default
+        if leftover.ending.lowercased() == RecordingFileStore.packageEnding {
+            guard FileManager.default.fileExists(atPath: leftover.url.path),
+                  let info = try? QmaInfo.read(package: leftover.url) else { return false }
+            let backup = leftover.url.appendingPathComponent("\(RecordingFileStore.backupFileName).\(info.format)")
+            let keptTap = leftover.url.appendingPathComponent("\(RecordingFileStore.tapFileName).\(info.format)")
+            return manager.fileExists(atPath: backup.path) && !manager.fileExists(atPath: keptTap.path)
+        }
+        let backupRecording = RecordingFileStore.temporaryURL(base: leftover.base + RecordingFileStore.backupSuffix, marker: RecordingFileStore.rawMarker, ending: leftover.ending)
+        return manager.fileExists(atPath: backupRecording.path)
     }
 
     /// Renames a leftover to `<base> (<label>).<ending>` (numbered when taken) and returns `line` with its new name
@@ -182,9 +227,9 @@ final class RecordingRecovery {
         return String(format: "is a recording that was not finished (%@); its last seconds may be missing.", length(seconds))
     }
 
-    /// An audio-only recording that was never closed: an audio file, or a .qma package of two. Nothing is mixed: a
-    /// file that opens becomes `X (recovered)`, one that does not `X (damaged)`; a package is recovered when one of
-    /// its files opens, and the report says which does not.
+    /// An audio-only recording that was never closed or was interrupted mid-merge: an audio file, or a .qma package.
+    /// For `.qma` packages, any stale `sys.mixing.*` staging file is removed and unmerged `sys-backup.*`/`sys-call.*`
+    /// files are merged into `sys.*` using `.tap-alive.txt` when present.
     nonisolated static func recoverAudio(_ leftover: RecordingFileStore.Leftover) async -> String {
         guard leftover.ending.lowercased() == RecordingFileStore.packageEnding else {
             guard let seconds = await RecordingMixer.inspect(leftover.url).seconds else {
@@ -192,13 +237,59 @@ final class RecordingRecovery {
             }
             return rename(leftover, RecoveryNames.recovered, "\"%@\" " + unfinished(seconds).replacingOccurrences(of: "%", with: "%%"))
         }
-        guard let info = try? QmaInfo.read(package: leftover.url) else {
-            return rename(leftover, RecoveryNames.damaged, unopenable)
+        let isTemporary = leftover.url.deletingPathExtension().pathExtension == RecordingFileStore.rawMarker
+        // Clean up any incomplete `sys.mixing.*` left inside the package by an interrupted system-audio merge
+        for staged in RecordingFileStore.packageStagingFiles(in: leftover.url) {
+            try? FileManager.default.removeItem(at: staged)
         }
-        let system = await RecordingMixer.inspect(info.systemAudio(in: leftover.url)).seconds != nil
+        guard let info = try? QmaInfo.read(package: leftover.url) else {
+            if isTemporary {
+                return rename(leftover, RecoveryNames.damaged, unopenable)
+            }
+            return String(format: "\"%@\" had an incomplete system audio merge; its temporary file was cleaned up.", leftover.url.lastPathComponent)
+        }
+        // If unmerged tap backup/call files sit inside the package alongside tap spans (or interrupted merge), merge them now
+        let sys = info.systemAudio(in: leftover.url)
+        let backup = leftover.url.appendingPathComponent("\(RecordingFileStore.backupFileName).\(info.format)")
+        let keptTap = leftover.url.appendingPathComponent("\(RecordingFileStore.tapFileName).\(info.format)")
+        let callCandidate = leftover.url.appendingPathComponent("\(RecordingFileStore.callFileName).\(info.format)")
+        let call = FileManager.default.fileExists(atPath: callCandidate.path) ? callCandidate : nil
+        let spansURL = RecordingFileStore.tapSpansURL(base: leftover.base)
+        var mergedSystemAudio = false
+        if FileManager.default.fileExists(atPath: sys.path),
+           FileManager.default.fileExists(atPath: backup.path),
+           !FileManager.default.fileExists(atPath: keptTap.path),
+           (!isTemporary || FileManager.default.fileExists(atPath: spansURL.path)) {
+            let spans = TapSpans.read(spansURL)
+            let staged = RecordingFileStore.stagingURL(for: sys)
+            let settings = MovieWriter.audioSettings(format: info.encoder, quality: 256, videoFormat: nil)
+            if RecordingFileStore.hasRoomForCopy(of: sys) {
+                do {
+                    try RecordingFileStore.checkFree(staging: staged)
+                    try await RecordingMixer.runWithWatchdog { watchdog in
+                        _ = try RecordingMixer.mergeSystemAudio(tap: sys, backup: backup, call: call, spans: spans, to: staged, settings: settings, watchdog: watchdog)
+                    }
+                    try RecordingFileStore.adoptMergedSystemAudio(merged: staged, tap: sys, keptTap: keptTap, backup: backup, call: call, keepSources: true)
+                    mergedSystemAudio = true
+                } catch {
+                    try? FileManager.default.removeItem(at: staged)
+                    print("Failed to merge system audio in leftover package \(leftover.url.lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        }
+        if !isTemporary {
+            if mergedSystemAudio {
+                return String(format: "\"%@\" had an interrupted system audio merge, which was finished now.", leftover.url.lastPathComponent)
+            }
+            return String(format: "\"%@\" had an interrupted system audio merge; its incomplete temporary file was cleaned up.", leftover.url.lastPathComponent)
+        }
+        let system = await RecordingMixer.inspect(sys).seconds != nil
         let microphone = await RecordingMixer.inspect(info.microphone(in: leftover.url)).seconds != nil
         guard system || microphone else { return rename(leftover, RecoveryNames.damaged, unopenable) }
         var line = "\"%@\" " + "is a recording that was not finished, with system audio and microphone as separate files."
+        if mergedSystemAudio {
+            line += " " + "Its system audio was merged now."
+        }
         if system && microphone {
             line += " " + "Open it in Holdfast to listen to it or to export a mix."
         } else {
@@ -239,12 +330,19 @@ final class RecordingRecovery {
         let what = complete
             ? String(format: "is a complete recording (%@) whose audio had not been mixed yet when the app went away.", length(seconds))
             : unfinished(seconds)
-        let tracks = max(2, info.audioTracks)
-        let separate = tracks > 2
-            ? "It plays, with its \(tracks) audio tracks as they were recorded (\(RecoveryNames.tapTracks(call: info.hasCallAudio, microphone: info.hasMicrophone))); many players only play the first."
-            : "It plays, with system audio and microphone as two separate audio tracks (many players only play the first, which is system audio)."
+        let tracks = info.mixable ? max(2, info.audioTracks) : info.audioTracks
+        let separate: String
+        if tracks > 2 {
+            separate = "It plays, with its \(tracks) audio tracks as they were recorded (\(RecoveryNames.tapTracks(call: info.hasCallAudio, microphone: info.hasMicrophone))); many players only play the first."
+        } else if tracks == 2 {
+            separate = "It plays, with system audio and microphone as two separate audio tracks (many players only play the first, which is system audio)."
+        } else if tracks == 1 {
+            separate = "It plays with its single audio track."
+        } else {
+            separate = "It plays without audio."
+        }
         let mixURL = RecordingFileStore.temporaryURL(base: base, marker: RecordingFileStore.mixMarker, ending: ending)
-        let final = RecordingFileStore.freeURL(base: base, label: RecoveryNames.mix(complete: complete), ending: ending)
+        var finalURL: URL?
         var failure: String?
         if !info.mixable {
             failure = "It does not have one video and two to four audio tracks."
@@ -259,7 +357,23 @@ final class RecordingRecovery {
                 let plan = try await RecordingMixer.mix(source: raw, output: mixURL, fileType: ending.lowercased() == "mov" ? .mov : .mp4, audioSettings: audioSettings,
                                                         tapSpans: spans, separateMicrophone: separateMicrophone, levelVoices: levelVoices, progress: progress)
                 try await RecordingMixer.verify(source: raw, output: mixURL, unfinished: !complete, plan: plan)
-                try FileManager.default.moveItem(at: mixURL, to: final)
+                // Choose a free destination AFTER the mix completes so a collision during the mix never deletes it
+                let label = RecoveryNames.mix(complete: complete)
+                var moved: URL?
+                for attempt in 0..<10 {
+                    let candidate = RecordingFileStore.freeURL(base: base, label: label, ending: ending)
+                    do {
+                        try FileManager.default.moveItem(at: mixURL, to: candidate)
+                        moved = candidate
+                        break
+                    } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileWriteFileExistsError && attempt < 9 {
+                        continue
+                    }
+                }
+                guard let published = moved else {
+                    throw RecordingError("Could not find a free name for the mixed recording.")
+                }
+                finalURL = published
             } catch {
                 print("Failed to mix the leftover \(raw.lastPathComponent): \(error)")
                 failure = error.localizedDescription
@@ -269,8 +383,10 @@ final class RecordingRecovery {
         }
         if let failure = failure {
             let line = "\"%@\" " + what + " " + String(format: "Mixing its audio now failed: %@", failure).replacingOccurrences(of: "%", with: "%%") + " " + separate
-            return rename(leftover, RecoveryNames.recording(complete: complete, mixed: false, tracks: tracks), line)
+            let label = tracks >= 2 ? RecoveryNames.recording(complete: complete, mixed: false, tracks: tracks) : RecoveryNames.recovered
+            return rename(leftover, label, line)
         }
+        let final = finalURL ?? RecordingFileStore.freeURL(base: base, label: RecoveryNames.mix(complete: complete), ending: ending)
         let mixed = String(format: "\"%@\" ", final.lastPathComponent) + what + " " + "Its audio was mixed now."
         let kept = "The recording as it was written, with its audio tracks separate, is kept as \"%@\"."
         return rename(leftover, RecoveryNames.recording(complete: complete, mixed: true, tracks: tracks), mixed.replacingOccurrences(of: "%", with: "%%") + " " + kept)

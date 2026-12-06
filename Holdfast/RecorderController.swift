@@ -26,11 +26,13 @@ struct RecorderEnvironment {
     var save: @MainActor (RecordingSession, RecordingContext, MovieWriter.Finished, String?, Bool) async -> Void = { _, _, _, _, _ in }
     /// Title and text of a notification of the watchdog. Sample queue.
     var notify: (String, String) -> Void = { _, _ in }
-    /// A frame with pixels of its own to save as a picture, and the folder of the recording when it is known.
+    /// A frame with pixels of its own to save as a picture, and the context of the recording when it is known.
     /// Called on the sample queue, so it must not encode or write there.
-    var savePicture: (CMSampleBuffer, String?) -> Void = { _, _ in }
+    var savePicture: (CMSampleBuffer, RecordingContext?) -> Void = { _, _ in }
     /// Title and text of the report of the launch recovery
     var report: @MainActor (String, String) -> Void = { _, _ in }
+    /// Whether any failure alert is currently waiting to be dismissed
+    var hasPendingAlerts: @MainActor () -> Bool = { false }
     /// Runs the handler once every alert that reports a failure has been dismissed
     var whenAlertsDismissed: @MainActor (@escaping () -> Void) -> Void = { $0() }
 }
@@ -50,8 +52,10 @@ enum StartRefusal {
 /// nothing asked of the recorder from then on reaches it.
 @MainActor
 final class RecorderController {
-    /// The one queue all stream outputs are delivered on, on which every session's writer and monitor live
+    /// The default sample queue (used by callers/tests that pass one). When `makeQueue` is provided, each
+    /// `RecordingSession` gets its own serial queue so one session's `finish()` never stalls the next.
     let queue: DispatchQueue
+    private let makeQueue: () -> DispatchQueue
     let environment: RecorderEnvironment
     let recovery = RecordingRecovery()
     /// The recording that is starting or running: from an accepted start until its stop is carried out
@@ -63,17 +67,27 @@ final class RecorderController {
     private(set) var finishing = [RecordingSession]()
     /// Set when the app was asked to quit and is waiting for its files to be final
     private(set) var quitRequested = false
+    /// Set while macOS permission dialogs are active before `begin()` creates a session
+    private(set) var requestingPermissions = false
+    private var permissionHandlers = [() -> Void]()
     private var idleHandlers = [() -> Void]()
     /// Files the user is exporting (a `.qma` player's Export, a trimmed clip), which quitting waits for
     private(set) var exportsRunning = 0
     private var exportHandlers = [() -> Void]()
 
-    init(queue: DispatchQueue, environment: RecorderEnvironment) {
+    init(queue: DispatchQueue = DispatchQueue(label: "Holdfast.samples"),
+         makeQueue: (() -> DispatchQueue)? = nil,
+         environment: RecorderEnvironment) {
         self.queue = queue
+        self.makeQueue = makeQueue ?? { queue }
         self.environment = environment
         recovery.runningChanged = { [unowned self] in environment.statusChanged(self) }
         recovery.progressChanged = { [unowned self] in environment.statusChanged(self) }
         recovery.report = environment.report
+    }
+
+    deinit {
+        DiskSpace.setRecording(false, for: ObjectIdentifier(self))
     }
 
     // MARK: - State
@@ -106,8 +120,8 @@ final class RecorderController {
 
     /// What is being recorded, from the start until the stop
     var streamType: StreamType? { session?.streamType }
-    /// Whether the stream of a recording exists, which is what the UI means by "recording"
-    var hasStream: Bool { session?.capture != nil }
+    /// Whether a running recording's stream exists, which is what the UI means by "recording"
+    var hasStream: Bool { state == .recording && session?.capture != nil }
     var isPaused: Bool { session?.isPaused ?? false }
     var isMagnifierEnabled: Bool { session?.isMagnifierEnabled ?? false }
     var isMicrophoneMuted: Bool { session?.isMicrophoneMuted ?? false }
@@ -124,10 +138,30 @@ final class RecorderController {
 
     /// Why a recording cannot be started now, nil when it can. Says nothing to the user: `canStart` does.
     var startRefusal: StartRefusal? {
-        if session != nil { return .recording }
+        if session != nil || requestingPermissions { return .recording }
         // A quit that is waiting would end the new recording when it goes ahead
         if quitRequested { return .quitting }
         return nil
+    }
+
+    /// Marks the start of macOS permission dialogs so overlapping starts and quits cannot race them
+    func beginPermissionRequest() -> Bool {
+        guard canStart() else { return false }
+        requestingPermissions = true
+        return true
+    }
+
+    /// Ends macOS permission dialogs and wakes any quit waiting on them
+    func endPermissionRequest() {
+        guard requestingPermissions else { return }
+        requestingPermissions = false
+        let handlers = permissionHandlers
+        permissionHandlers = []
+        handlers.forEach { $0() }
+    }
+
+    private func whenPermissionsDone(_ handler: @escaping () -> Void) {
+        if !requestingPermissions { handler() } else { permissionHandlers.append(handler) }
     }
 
     /// Whether a recording can be started now: always, unless one is starting or running or the app waits to quit
@@ -149,7 +183,7 @@ final class RecorderController {
             if session == nil { environment.startAbandoned() }
             return nil
         }
-        let session = RecordingSession(streamType: streamType, autoStop: autoStop, queue: queue, environment: environment,
+        let session = RecordingSession(streamType: streamType, autoStop: autoStop, queue: makeQueue(), environment: environment,
                                        stateChanged: { [weak self] session, old in self?.stateChanged(of: session, from: old) },
                                        statusChanged: { [weak self] session in self?.statusChanged(of: session) })
         self.session = session
@@ -213,8 +247,10 @@ final class RecorderController {
         if exportsRunning == 0 { handler() } else { exportHandlers.append(handler) }
     }
 
-    /// Nothing is being recorded, saved, recovered or exported: quitting cuts nothing off
-    private var isQuiet: Bool { state == .idle && !recovery.isRunning && exportsRunning == 0 }
+    /// Nothing is being recorded, saved, recovered or exported, and no failure alert is waiting: quitting cuts nothing off
+    private var isQuiet: Bool {
+        state == .idle && !recovery.isRunning && exportsRunning == 0 && !requestingPermissions && !environment.hasPendingAlerts()
+    }
 
     /// For `applicationShouldTerminate`. True when the app can quit now. Otherwise a recording that is starting or
     /// running is stopped, no new one can be started (`canStart`), and `reply` is called, once, when the files of
@@ -234,11 +270,13 @@ final class RecorderController {
     /// Calls `reply` once idle, the recovery and the exports done and the alerts dismissed, all at the same time:
     /// checked again at the end, since the waits follow each other and the reply ends whatever runs then.
     private func replyWhenDone(_ reply: @escaping () -> Void) {
-        whenIdle { [self] in
-            recovery.whenDone { [self] in
-                whenExportsDone { [self] in
-                    environment.whenAlertsDismissed { [self] in
-                        if isQuiet { reply() } else { replyWhenDone(reply) }
+        whenPermissionsDone { [self] in
+            whenIdle { [self] in
+                recovery.whenDone { [self] in
+                    whenExportsDone { [self] in
+                        environment.whenAlertsDismissed { [self] in
+                            if isQuiet { reply() } else { replyWhenDone(reply) }
+                        }
                     }
                 }
             }

@@ -231,10 +231,11 @@ func sessionTests() async {
         let capture = FakeCapture(rig.journal)
         capture.holdsStop = true
         session.attach(capture)
-        expect(rig.controller.hasStream, "the stream exists")
+        expect(!rig.controller.hasStream, "not active for UI/hotkeys until recording")
         session.startCapturing()
         session.startMonitor()
         session.enterRecording()
+        expect(rig.controller.hasStream, "the stream is active once recording")
         expect(rig.controller.state == .recording, "recording once the capture runs")
         expectEqual(rig.controller.startRefusal, .recording, "no second recording")
         expect(!rig.controller.canStart() && rig.journal.count("refused") == 0, "and nothing to tell: nothing offers a start then")
@@ -367,8 +368,8 @@ func sessionTests() async {
         second.session.captureEnded(second.capture, reason: "The screen capture stopped")
         expect(await rig.idle(), "idle after the stream ended")
         expectEqual(rig.saved.last?.reason, "The screen capture stopped", "the reason reaches the report")
-        expectEqual(rig.journal.count("capture.release"), 1, "the stream that ended is given up")
-        expectEqual(rig.journal.count("capture.stop"), 1, "and not stopped again (the one stop is the first recording's)")
+        expectEqual(rig.journal.count("capture.release"), 0, "the capture is stopped through stopCapture instead of released prematurely")
+        expectEqual(rig.journal.count("capture.stop"), 2, "stop() awaits capture.stop so taps tear down before writer.finish()")
     }
 
     await test("session: a second start is refused only while a recording is starting or running") {
@@ -558,7 +559,8 @@ func sessionTests() async {
     await test("session: Save Frame keeps the picture on screen now, or the first one written") {
         let rig = try Rig("session-picture")
         let (session, _, writer) = try rig.start()
-        func pictures() -> [String] { rig.journal.all.filter { $0.hasPrefix("picture") } }
+        let journal = rig.journal
+        func pictures() -> [String] { journal.all.filter { $0.hasPrefix("picture") } }
         func frame(_ seconds: Double, complete: Bool = true) throws -> CaptureSample {
             CaptureSample(kind: .screen(complete: complete), buffer: try videoFrame(at: time(seconds)), pts: time(seconds))
         }
@@ -571,11 +573,14 @@ func sessionTests() async {
         writer.picture = nil
         session.savePicture()
         let audio = CaptureSample(kind: .audio, buffer: try audioBuffer(rate: 48000, channels: 2, frames: 480, at: time(8)), pts: time(8))
-        try rig.queue.sync {
+        let incomplete8 = try frame(8, complete: false)
+        let complete9 = try frame(9)
+        let complete10 = try frame(10)
+        rig.queue.sync {
             session.received(audio)
-            session.received(try frame(8, complete: false))
-            session.received(try frame(9))
-            session.received(try frame(10))
+            session.received(incomplete8)
+            session.received(complete9)
+            session.received(complete10)
         }
         expectEqual(pictures(), ["picture 7", "picture 9"], "the first complete frame after the request")
         rig.controller.stop()
@@ -583,7 +588,8 @@ func sessionTests() async {
 
         let (audioOnly, _, _) = try rig.start(audioOnly: true)
         expect(!audioOnly.savePicture(), "an audio-only recording has no picture to save")
-        try rig.queue.sync { audioOnly.received(try frame(11)) }
+        let complete11 = try frame(11)
+        rig.queue.sync { audioOnly.received(complete11) }
         expectEqual(pictures().count, 2, "not even the stream's 2 x 2 frames")
         rig.controller.stop()
         expect(await rig.idle(), "idle")
@@ -607,7 +613,7 @@ func sessionTests() async {
         run.capture.answer()
         queue.sync {}
         let before = queue.sync { run.writer.monitored }
-        Thread.sleep(forTimeInterval: 1.2)
+        usleep(1_200_000)
         expectEqual(queue.sync { run.writer.monitored }, before, "nothing is filled or judged after the capture has stopped")
         expectEqual(rig.journal.count("writer.finish"), 0, "though the writer has not been taken yet")
         expect(await rig.idle(), "the stop then goes on to the end")
@@ -640,5 +646,110 @@ func sessionTests() async {
         expectEqual(journal.all.filter { $0.hasPrefix("notify") }.count, 1, "the time muted does not count towards a warning after it")
         expectEqual(shown.all.last, "none silent", "no warning right after the mute")
         queue.sync { monitor.stop() }
+    }
+
+    await test("session: capture.start() timeout abandons start cleanly") {
+        let rig = try Rig("session-start-timeout")
+        let (session, _, _) = try rig.start(enter: false)
+        expectEqual(rig.controller.state, .starting, "starting before capture.start()")
+        var timedOut = false
+        do {
+            try await withTimeout(seconds: 0.08, message: "Starting the screen capture timed out.") {
+                // Simulates a hung SCStream.startCapture() without leaking a continuation
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+            }
+        } catch {
+            timedOut = true
+            session.abandonStart()
+        }
+        expect(timedOut, "hanging start times out")
+        expectEqual(rig.controller.state, .idle, "abandoned back to idle")
+        expect(rig.controller.session == nil, "no leftover session")
+        expectEqual(rig.journal.count("writer.cancel"), 1, "writer cancelled")
+        expectEqual(rig.journal.count("capture.release"), 1, "capture released")
+    }
+
+    await test("session: canQuit waits while failure alerts are pending even when idle") {
+        let folder = try Suite.folder("session-quit-alerts")
+        var alertsOpen = true
+        var alertHandlers = [() -> Void]()
+        var environment = RecorderEnvironment()
+        environment.hasPendingAlerts = { alertsOpen }
+        environment.whenAlertsDismissed = { handler in
+            if alertsOpen { alertHandlers.append(handler) } else { handler() }
+        }
+        let controller = RecorderController(queue: DispatchQueue(label: "HoldfastTests.alerts"), environment: environment)
+        var replied = 0
+        expect(!controller.canQuit { replied += 1 }, "does not quit while an alert is open")
+        expect(controller.quitRequested, "quit is waiting")
+        expectEqual(replied, 0, "no reply before alert dismissal")
+        alertsOpen = false
+        let waiting = alertHandlers
+        alertHandlers = []
+        waiting.forEach { $0() }
+        expectEqual(replied, 1, "quits once alerts are dismissed")
+        _ = folder
+    }
+
+    await test("session: Save Frame ignores paused frames and does not save while starting") {
+        let rig = try Rig("session-picture-paused")
+        let (starting, _, _) = try rig.start(enter: false)
+        expect(!starting.savePicture(), "savePicture refused while starting")
+        starting.abandonStart()
+
+        let (session, _, writer) = try rig.start()
+        let journal = rig.journal
+        func pictures() -> [String] { journal.all.filter { $0.hasPrefix("picture") } }
+        // Request a frame while paused (no currentPicture)
+        writer.picture = nil
+        rig.controller.togglePause()
+        expect(rig.controller.isPaused, "paused")
+        session.savePicture()
+        let pausedFrame = CaptureSample(kind: .screen(complete: true), buffer: try videoFrame(at: time(12)), pts: time(12))
+        rig.queue.sync { session.received(pausedFrame) }
+        expectEqual(pictures(), [], "paused frame is never saved")
+        // Even if wantsPicture was set before pausing, a paused frame must not fulfill it
+        rig.controller.togglePause()
+        session.savePicture()
+        rig.queue.sync {}
+        rig.controller.togglePause()
+        let pausedFrame2 = CaptureSample(kind: .screen(complete: true), buffer: try videoFrame(at: time(13)), pts: time(13))
+        rig.queue.sync { session.received(pausedFrame2) }
+        expectEqual(pictures(), [], "wantsPicture is not fulfilled while paused")
+        rig.controller.togglePause()
+        let resumedFrame = CaptureSample(kind: .screen(complete: true), buffer: try videoFrame(at: time(14)), pts: time(14))
+        rig.queue.sync { session.received(resumedFrame) }
+        expectEqual(pictures(), ["picture 14"], "fulfilled once resumed")
+        rig.controller.stop()
+        expect(await rig.idle(), "idle")
+    }
+
+    await test("session: pausing before sessionStart does not fabricate startTime, and permissions gate starts and quit") {
+        let rig = try Rig("session-pre-start-pause")
+        let (session, _, _) = try rig.start(autoStop: 1)
+        expectEqual(session.elapsed(), 0, "no time before sessionStart")
+        rig.controller.togglePause()
+        rig.controller.togglePause()
+        expectEqual(session.elapsed(), 0, "resuming before sessionStart keeps elapsed at 0")
+        expect(!session.autoStopIsDue(), "auto-stop is not armed before sessionStart")
+        rig.controller.stop()
+        expect(await rig.idle(), "idle")
+
+        // Overlapping permission requests are refused, and canQuit waits until permissions end
+        expect(rig.controller.beginPermissionRequest(), "first permission request accepted")
+        expect(!rig.controller.beginPermissionRequest(), "overlapping permission request refused")
+        expect(rig.controller.begin(.screen) == nil, "no session begins while permission dialog is open")
+        var quitReplied = 0
+        expect(!rig.controller.canQuit { quitReplied += 1 }, "canQuit waits for permission dialog")
+        rig.controller.endPermissionRequest()
+        expectEqual(quitReplied, 1, "quit replies once permission dialog finishes")
+
+        // Per-session sample queues via makeQueue
+        let multi = RecorderController(makeQueue: { DispatchQueue(label: "HoldfastTests.per-session.\(UUID().uuidString)") }, environment: RecorderEnvironment())
+        let first = try require(multi.begin(.screen), "first")
+        first.abandonStart()
+        let second = try require(multi.begin(.screen), "second")
+        expect(first.queue !== second.queue, "each session gets its own serial sample queue")
+        second.abandonStart()
     }
 }

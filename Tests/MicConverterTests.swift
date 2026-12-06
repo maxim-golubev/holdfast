@@ -562,4 +562,117 @@ func micConverterTests() async {
         expectEqual(RecLog.lines.filter { $0.contains("behind the recording") }.count, 1, "the late timestamps shifted the timeline once")
         expect(mic.converter.framesWritten > 30 * 48000, "most of the microphone's audio is on the track: \(Double(mic.converter.framesWritten) / 48000) s of 36.3 s")
     }
+
+    await test("MicConverter: 16 kHz mono and 96 kHz stereo microphones convert cleanly") {
+        for (rate, channels) in [(16000.0, UInt32(1)), (96000.0, UInt32(2))] {
+            let mic = try Mic()
+            try mic.deliver(1, rate: rate, channels: channels, amplitude: 0.5)
+            expect(mic.track.contiguous, "\(Int(rate)) Hz x\(channels): contiguous")
+            expectEqual(mic.converter.buffersWritten, 50, "\(Int(rate)) Hz x\(channels): buffers written")
+            expectEqual(mic.converter.buffersFailed, 0, "\(Int(rate)) Hz x\(channels): no failures")
+            expectClose(mic.trackSeconds, 1, within: 0.02, "\(Int(rate)) Hz x\(channels): track length")
+            expect(mic.converter.loudestPeak > 0.3, "\(Int(rate)) Hz x\(channels): non-zero peak (\(mic.converter.loudestPeak))")
+        }
+    }
+
+    await test("MicConverter: 4-channel discrete and layoutless microphones produce non-zero stereo audio") {
+        func makeFourChannelBuffer(withLayout: Bool, at pts: CMTime, frames: Int = 960, rate: Double = 48000) throws -> CMSampleBuffer {
+            let channels: UInt32 = 4
+            let layout = try require(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels), "discrete layout")
+            let pcmFormat = try require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, interleaved: false, channelLayout: layout), "4ch format")
+            let pcm = try require(AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(frames)), "4ch pcm")
+            pcm.frameLength = AVAudioFrameCount(frames)
+            let data = try require(pcm.floatChannelData, "float data")
+            for frame in 0..<frames {
+                data[0][frame] = 0.5 * Float(sin(2 * Double.pi * 440 * Double(frame) / rate))
+                data[1][frame] = 0.4 * Float(sin(2 * Double.pi * 880 * Double(frame) / rate))
+                data[2][frame] = 0.1
+                data[3][frame] = -0.1
+            }
+            var asbd = pcmFormat.streamDescription.pointee
+            var description: CMAudioFormatDescription?
+            let status: OSStatus
+            if withLayout {
+                var acl = AudioChannelLayout()
+                acl.mChannelLayoutTag = kAudioChannelLayoutTag_DiscreteInOrder | channels
+                status = CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd,
+                                                        layoutSize: MemoryLayout<AudioChannelLayout>.size, layout: &acl,
+                                                        magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                                                        formatDescriptionOut: &description)
+            } else {
+                status = CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd,
+                                                        layoutSize: 0, layout: nil,
+                                                        magicCookieSize: 0, magicCookie: nil, extensions: nil,
+                                                        formatDescriptionOut: &description)
+            }
+            guard status == noErr, let formatDescription = description else {
+                throw TestError("4ch format description failed: \(status)")
+            }
+            return try require(AudioSilence.sampleBuffer(from: pcm, description: formatDescription, at: pts), "4ch sample buffer")
+        }
+
+        for withLayout in [true, false] {
+            let label = withLayout ? "discrete 4ch" : "layoutless 4ch"
+            let converter = try require(MicConverter(), "converter")
+            let track = Track()
+            converter.start(at: time(100))
+            for i in 0..<20 {
+                let pts = time(100 + Double(i) * 0.02)
+                let buffer = try makeFourChannelBuffer(withLayout: withLayout, at: pts)
+                expect(converter.convert(buffer, at: pts, arrival: time(100 + Double(i) * 0.02 + 0.025)) { track.append($0) }, "\(label): buffer \(i) written")
+            }
+            expectEqual(converter.buffersWritten, 20, "\(label): all buffers written")
+            expectEqual(converter.buffersFailed, 0, "\(label): no failed buffers")
+            expectEqual(converter.formatChanges, 0, "\(label): no spurious format changes")
+            expectEqual(converter.buffersAllZero, 0, "\(label): no all-zero buffers")
+            expect(converter.loudestPeak > 0.35, "\(label): audio is non-zero (\(converter.loudestPeak))")
+            expect(track.contiguous, "\(label): contiguous")
+        }
+    }
+
+    await test("MicConverter: realign resets the resampler so pre-pause audio does not bleed into silence") {
+        let mic = try Mic()
+        // Feed a loud 24 kHz mono tone so the polyphase resampler delay line holds non-zero samples
+        try mic.deliver(0.2, rate: 24000, channels: 1, amplitude: 0.9)
+        expect(mic.converter.lastPeak > 0.5, "loud tone before realign")
+        mic.converter.realign()
+        // Immediately feed digital silence after realign: no residual tone may bleed out
+        try mic.deliver(0.02, rate: 24000, channels: 1, amplitude: 0)
+        expectEqual(mic.converter.lastPeak, 0, "resampler delay line cleared by realign")
+    }
+
+    await test("MicConverter: shift is not committed when append fails, and long stall + lagging clock shifts promptly") {
+        // Part 1: failed append must not commit shift
+        let mic = try Mic()
+        mic.knowsArrival = false
+        try mic.deliver(1)
+        mic.wait(4)
+        mic.converter.fill(upTo: mic.present, atLeast: 24000) { mic.track.append($0) }
+        mic.lag = 3_000_000_000
+        // Drop 0.98 s (49 buffers of 20 ms); the 50th buffer reaches longestDrop (1.0 s) and plans a shift
+        try mic.deliver(0.98)
+        expectEqual(mic.converter.shifts, 0, "no shift yet after 0.98 s")
+        mic.track.accepts = false
+        try mic.deliver(0.02)
+        expectEqual(mic.converter.shifts, 0, "shift is NOT committed when append returns false")
+        expectEqual(mic.converter.buffersFailed, 1, "counted as failed")
+        mic.track.accepts = true
+        try mic.deliver(0.1)
+        expectEqual(mic.converter.shifts, 1, "shift is committed once append succeeds")
+        expect(mic.track.contiguous, "track remains contiguous")
+
+        // Part 2: long stall (15 s) with monitor + lagging clock recovers in ~2 s instead of dropping 15 s
+        let stalled = try Mic()
+        stalled.monitor = true
+        try stalled.deliver(2)
+        stalled.wait(15)
+        stalled.lag = 15_000_000_000
+        try stalled.deliver(6)
+        let afterStall = Array(stalled.results.suffix(300))
+        let dropped = afterStall.prefix { !$0 }.count
+        expect(dropped >= 100 && dropped <= 130, "recovers in ~2 s steadyWindow instead of dropping 15 s: dropped \(dropped) buffers")
+        expectEqual(stalled.converter.shifts, 1, "shifted once")
+        expect(afterStall.dropFirst(dropped).allSatisfy { $0 }, "remaining live speech is recorded")
+        expect(stalled.track.contiguous, "contiguous after long stall recovery")
+    }
 }

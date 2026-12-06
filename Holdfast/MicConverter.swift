@@ -23,7 +23,7 @@ enum AudioSilence {
     /// Wraps PCM audio in a sample buffer that starts at `pts`. `description` must describe the format of `pcm`.
     static func sampleBuffer(from pcm: AVAudioPCMBuffer, description: CMAudioFormatDescription, at pts: CMTime) -> CMSampleBuffer? {
         let rate = pcm.format.sampleRate
-        guard rate > 0, pts.isValid else { return nil }
+        guard rate > 0, pts.isNumeric else { return nil }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: CMTimeScale(rate)),
             presentationTimeStamp: pts,
@@ -67,6 +67,8 @@ final class MicConverter {
     private let outputFormat: AVAudioFormat
     private var inputFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
+    /// True when `AVAudioConverter(from:to:)` returned nil for `inputFormat` so we don't spam retries until format changes
+    private var formatUnsupported = false
     /// Where the next sample goes on the writer's timeline
     private var nextPTS = CMTime.invalid
     /// End of the track on the writer's timeline, invalid before it has started
@@ -87,6 +89,9 @@ final class MicConverter {
     private var shift = CMTime.zero
     /// The buffers that arrived behind the end of the track since the last one written, nil while there are none
     private var late: LateRun?
+    /// `nextPTS` when `late` started, so a static filled track (which late buffers catch up to) is distinguished from
+    /// a live track the monitor keeps advancing (where a lagging clock must shift promptly once steady)
+    private var lateTrackEnd = CMTime.invalid
     /// How much is dropped before a microphone whose arrival times are not known is taken to lag
     private let longestDrop: Double = 1
     /// Seconds of arrivals over which the age of late buffers must hold steady before they are taken to lag
@@ -134,7 +139,7 @@ final class MicConverter {
 
     /// Starts the timeline at the writer session's start time, so a microphone that delivers late is padded with silence
     func start(at pts: CMTime) {
-        guard !nextPTS.isValid else { return }
+        guard !nextPTS.isNumeric, pts.isNumeric else { return }
         nextPTS = CMTimeConvertScale(pts, timescale: MicConverter.sampleRate, method: .default)
         aligning = true
     }
@@ -142,7 +147,16 @@ final class MicConverter {
     /// The next buffer is placed at its own time exactly. For a point where the timeline is put together anew.
     func realign() {
         aligning = true
+        converter?.reset()
         endLateRun()
+    }
+
+    /// A planned timeline shift for a lagging clock, committed only after `resample` and `append` succeed
+    private struct PendingShift {
+        let lag: CMTime
+        let lagSeconds: Double
+        let dropped: Double
+        let age: Double?
     }
 
     /// Converts one microphone buffer whose (pause adjusted) start time is `pts` and hands the result to `append`,
@@ -164,11 +178,13 @@ final class MicConverter {
     @discardableResult
     func convert(_ sampleBuffer: CMSampleBuffer, at pts: CMTime, arrival: CMTime = .invalid, append: (CMSampleBuffer) -> Bool) -> Bool {
         buffersIn += 1
+        guard pts.isNumeric else { buffersFailed += 1; return false }
         var start = CMTimeConvertScale(CMTimeAdd(pts, shift), timescale: MicConverter.sampleRate, method: .default)
-        guard start.isValid else { buffersFailed += 1; return false }
+        guard start.isNumeric else { buffersFailed += 1; return false }
         // Frames to leave out at the front of this buffer, so that what follows starts exactly at the end of the track
         var skip: Int64 = 0
-        if nextPTS.isValid {
+        var pendingShift: PendingShift?
+        if nextPTS.isNumeric {
             var missing = CMTimeSubtract(start, nextPTS).value
             if missing > tolerance && shift > .zero {
                 // The buffers are no longer behind: take back as much of the shift as there is room for
@@ -179,12 +195,13 @@ final class MicConverter {
             }
             if missing > tolerance {
                 guard writeSilence(frames: min(missing, longestFill), append: append) else { buffersFailed += 1; return false }
+                converter?.reset()
                 // Still behind after a long hole: keep filling on the next buffers before audio is written again
                 if missing > longestFill { buffersDropped += 1; return false }
             } else if missing < -tolerance {
                 let lag = CMTimeSubtract(nextPTS, start)
-                guard lateBufferIsShifted(sampleBuffer, at: pts, arrival: arrival, lag: lag) else { buffersDropped += 1; return false }
-                shift = CMTimeAdd(shift, lag)
+                guard let planned = evaluateLateBuffer(sampleBuffer, at: pts, arrival: arrival, lag: lag) else { buffersDropped += 1; return false }
+                pendingShift = planned
             } else if aligning, missing > 0 {
                 guard writeSilence(frames: missing, append: append) else { buffersFailed += 1; return false }
             } else if aligning, missing < 0 {
@@ -200,6 +217,18 @@ final class MicConverter {
             converted = rest
         }
         guard let buffer = makeSampleBuffer(from: converted), append(buffer) else { buffersFailed += 1; return false }
+        if let pending = pendingShift {
+            shift = CMTimeAdd(shift, pending.lag)
+            lateSecondsDropped += pending.dropped
+            shifts += 1
+            late = nil
+            lateTrackEnd = .invalid
+            if let age = pending.age {
+                RecLog.write(String(format: "Microphone buffers are %.2f s behind the recording and keep arriving at real-time pace, each %.2f s after its time: the microphone's clock lags. They are recorded that much late from here on (%.2f s of late audio dropped before)", pending.lagSeconds, age, pending.dropped))
+            } else {
+                RecLog.write(String(format: "Microphone buffers are %.2f s behind the recording (their arrival times are not known); they are recorded that much late from here on (%.2f s of late audio dropped before)", pending.lagSeconds, pending.dropped))
+            }
+        }
         buffersWritten += 1
         framesWritten += Int64(converted.frameLength)
         aligning = false
@@ -216,43 +245,40 @@ final class MicConverter {
         return true
     }
 
-    /// Counts a buffer that lies `lag` behind the end of the track and decides what becomes of it: false when it is
-    /// dropped, true when the timeline is shifted by `lag` so that it goes at the end of the track. Logs the shift.
-    private func lateBufferIsShifted(_ sampleBuffer: CMSampleBuffer, at pts: CMTime, arrival: CMTime, lag: CMTime) -> Bool {
-        let duration = CMTimeGetSeconds(sampleBuffer.duration)
+    /// Counts a buffer that lies `lag` behind the end of the track and decides what becomes of it: nil when it is
+    /// dropped, or a `PendingShift` to commit once the buffer is resampled and appended cleanly.
+    private func evaluateLateBuffer(_ sampleBuffer: CMSampleBuffer, at pts: CMTime, arrival: CMTime, lag: CMTime) -> PendingShift? {
+        let duration = sampleBuffer.duration.isNumeric ? CMTimeGetSeconds(sampleBuffer.duration) : 0
         let length = duration.isFinite && duration > 0 ? duration : 0.02
         let lagSeconds = CMTimeGetSeconds(lag)
+        if late == nil { lateTrackEnd = nextPTS }
         var run = late ?? LateRun(span: lagSeconds, window: MicConverter.steadyWindow)
         run.buffers += 1
         run.audio += length
         let shifted: Bool
-        if arrival.isValid {
+        if arrival.isNumeric {
             run.note(arrival: CMTimeGetSeconds(arrival), age: CMTimeGetSeconds(CMTimeSubtract(arrival, pts)) - length)
-            shifted = run.isSteady && run.audio >= run.span
+            // When the monitor keeps advancing the track during a long stall, cap the audio wait at `steadyWindow`
+            // so a lagging clock recovers promptly once proven steady instead of dropping the whole stall span.
+            let trackAdvanced = lateTrackEnd.isNumeric && nextPTS > lateTrackEnd
+            let requiredAudio = trackAdvanced ? min(run.span, MicConverter.steadyWindow) : run.span
+            shifted = run.isSteady && run.audio >= requiredAudio
         } else {
             shifted = run.audio > longestDrop
         }
         guard shifted else {
             late = run
-            return false
+            return nil
         }
         // This buffer is written at the end of the track; the ones before it were dropped
-        let dropped = run.audio - length
-        lateSecondsDropped += dropped
-        shifts += 1
-        late = nil
-        if let age = run.lastAge {
-            RecLog.write(String(format: "Microphone buffers are %.2f s behind the recording and keep arriving at real-time pace, each %.2f s after its time: the microphone's clock lags. They are recorded that much late from here on (%.2f s of late audio dropped before)", lagSeconds, age, dropped))
-        } else {
-            RecLog.write(String(format: "Microphone buffers are %.2f s behind the recording (their arrival times are not known); they are recorded that much late from here on (%.2f s of late audio dropped before)", lagSeconds, dropped))
-        }
-        return true
+        return PendingShift(lag: lag, lagSeconds: lagSeconds, dropped: run.audio - length, age: run.lastAge)
     }
 
     /// The late buffers were followed by one at its own time: they were dropped and the timeline did not move
     private func endLateRun() {
         guard let run = late else { return }
         late = nil
+        lateTrackEnd = .invalid
         lateSecondsDropped += run.audio
         // Less than a quarter of a second is a hiccup, not worth a line
         guard run.audio >= 0.25 else { return }
@@ -266,11 +292,13 @@ final class MicConverter {
     /// Writes silence from the end of the track up to `pts`, when at least `frames` are missing.
     /// Used while the microphone delivers nothing and to bring the track to full length when the recording stops.
     func fill(upTo pts: CMTime, atLeast frames: Int64 = 1, append: (CMSampleBuffer) -> Bool) {
+        guard nextPTS.isNumeric, pts.isNumeric else { return }
         let end = CMTimeConvertScale(pts, timescale: MicConverter.sampleRate, method: .default)
-        guard nextPTS.isValid, end.isValid else { return }
+        guard end.isNumeric else { return }
         let missing = CMTimeSubtract(end, nextPTS).value
         guard missing >= max(frames, 1) else { return }
         _ = writeSilence(frames: missing, append: append)
+        converter?.reset()
         // The end of the track is now a time no buffer was measured against
         aligning = true
     }
@@ -306,10 +334,33 @@ final class MicConverter {
         nextPTS = CMTimeAdd(nextPTS, CMTime(value: frames, timescale: MicConverter.sampleRate))
     }
 
+    /// Builds an `AVAudioFormat` from `description`, giving layoutless multi-channel (>2 ch) devices a discrete
+    /// channel layout so `AVAudioFormat(cmAudioFormatDescription:)` never fails with `channelCount == 0`.
+    private static func audioFormat(from description: CMAudioFormatDescription) -> AVAudioFormat? {
+        let direct = AVAudioFormat(cmAudioFormatDescription: description)
+        if direct.sampleRate > 0, direct.channelCount > 0 { return direct }
+        guard var asbd = description.audioStreamBasicDescription, asbd.mSampleRate > 0, asbd.mChannelsPerFrame > 0 else { return nil }
+        if asbd.mChannelsPerFrame > 2 {
+            guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | asbd.mChannelsPerFrame) else { return nil }
+            return AVAudioFormat(streamDescription: &asbd, channelLayout: layout)
+        }
+        return AVAudioFormat(streamDescription: &asbd)
+    }
+
+    /// Ensures `converter` maps input channels instead of leaving `channelMap` as `[-1, -1]` (which Core Audio does
+    /// for >2 ch discrete/unknown layouts, silently outputting zeros).
+    private static func configureChannelMap(of converter: AVAudioConverter, input: AVAudioFormat, output: AVAudioFormat) {
+        let map = converter.channelMap
+        let needsMap = map.isEmpty || map.allSatisfy { $0.intValue < 0 } || (input.channelCount > 2 && map.contains { $0.intValue < 0 })
+        guard needsMap, input.channelCount > 0, output.channelCount > 0 else { return }
+        let inChannels = Int(input.channelCount)
+        let outChannels = Int(output.channelCount)
+        converter.channelMap = (0..<outChannels).map { NSNumber(value: $0 < inChannels ? $0 : 0) }
+    }
+
     private func resample(_ sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
         guard let description = sampleBuffer.formatDescription, description.mediaType == .audio else { return nil }
-        let format = AVAudioFormat(cmAudioFormatDescription: description)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return nil }
+        guard let format = MicConverter.audioFormat(from: description) else { return nil }
         if inputFormat != format {
             if let old = inputFormat {
                 formatChanges += 1
@@ -317,12 +368,21 @@ final class MicConverter {
             }
             converter = AVAudioConverter(from: format, to: outputFormat)
             inputFormat = format
-            if converter == nil {
+            formatUnsupported = (converter == nil)
+            if let created = converter {
+                MicConverter.configureChannelMap(of: created, input: format, output: outputFormat)
+            } else {
                 RecLog.write("Microphone: no converter from \(format) to \(outputFormat); its audio is left out until the format changes")
+            }
+        } else if converter == nil && !formatUnsupported {
+            converter = AVAudioConverter(from: format, to: outputFormat)
+            if let created = converter {
+                MicConverter.configureChannelMap(of: created, input: format, output: outputFormat)
             }
         }
         guard let converter = converter else { return nil }
         let outputRate = Double(MicConverter.sampleRate)
+        var conversionFailed = false
         let converted = try? sampleBuffer.withAudioBufferList { list, _ -> AVAudioPCMBuffer? in
             guard let input = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: list.unsafePointer) else { return nil }
             let capacity = AVAudioFrameCount((Double(input.frameLength) * outputRate / format.sampleRate).rounded(.up)) + 1024
@@ -340,10 +400,15 @@ final class MicConverter {
                 return input
             }
             if status == .error {
+                conversionFailed = true
                 RecLog.write("Microphone conversion failed: \(String(describing: error))")
                 return nil
             }
             return output
+        }
+        if conversionFailed {
+            self.converter = nil
+            return nil
         }
         guard let output = converted, output.frameLength > 0 else { return nil }
         return output

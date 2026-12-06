@@ -31,6 +31,157 @@ enum RecordingMixer {
     }
     static let sampleRate = 48000.0
 
+    /// Frame index for `seconds` at `rate`, nil when non-finite or outside `Int64` range
+    static func frameIndex(seconds: Double, rate: Double = sampleRate) -> Int64? {
+        guard seconds.isFinite, rate.isFinite, rate > 0 else { return nil }
+        let scaled = (seconds * rate).rounded()
+        guard scaled.isFinite, scaled >= Double(Int64.min / 2), scaled <= Double(Int64.max / 2) else { return nil }
+        return Int64(scaled)
+    }
+
+    /// One-shot synchronization gate for racing completion against a timeout or watchdog
+    private final class OnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if claimed { return false }
+            claimed = true
+            return true
+        }
+    }
+
+    /// Transfers non-Sendable AVFoundation read handles safely across a single background-queue hop
+    private struct SendableBox<Value>: @unchecked Sendable {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    /// Tracks progress of a long-running pass and triggers cancellation if no progress occurs for `limit` seconds.
+    final class StallWatchdog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var activity = DispatchTime.now().uptimeNanoseconds
+        private var stalled = false
+        private var stopped = false
+        private var cancelAction: (() -> Void)?
+        private var stallHandler: (() -> Void)?
+        private var timer: DispatchSourceTimer?
+        let limit: TimeInterval
+
+        init(limit: TimeInterval = RecordingMixer.stallLimit) {
+            self.limit = limit
+        }
+
+        func noteProgress() {
+            lock.lock()
+            activity = DispatchTime.now().uptimeNanoseconds
+            lock.unlock()
+        }
+
+        var didStall: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return stalled
+        }
+
+        func setCancelAction(_ action: (() -> Void)?) {
+            lock.lock()
+            let alreadyStalled = stalled
+            cancelAction = action
+            lock.unlock()
+            if alreadyStalled { action?() }
+        }
+
+        fileprivate func start(onStall: @escaping () -> Void) {
+            lock.lock()
+            guard !stopped else { lock.unlock(); return }
+            stallHandler = onStall
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            let interval = max(0.5, min(2.0, limit / 4))
+            timer.schedule(deadline: .now() + interval, repeating: interval)
+            timer.setEventHandler { [weak self] in self?.check() }
+            self.timer = timer
+            lock.unlock()
+            timer.resume()
+        }
+
+        private func check() {
+            lock.lock()
+            guard !stopped, !stalled else { lock.unlock(); return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let idle = now > activity ? Double(now - activity) / 1_000_000_000 : 0
+            guard idle > limit else { lock.unlock(); return }
+            stalled = true
+            let cancel = cancelAction
+            let handler = stallHandler
+            timer?.cancel()
+            timer = nil
+            lock.unlock()
+            cancel?()
+            handler?()
+        }
+
+        func stop() {
+            lock.lock()
+            stopped = true
+            timer?.cancel()
+            timer = nil
+            cancelAction = nil
+            stallHandler = nil
+            lock.unlock()
+        }
+    }
+
+    /// Runs blocking work on a background queue (off Swift's cooperative pool) under a stall watchdog.
+    static func runWithWatchdog<T>(
+        limit: TimeInterval = stallLimit,
+        stallMessage: String = String(format: "Mixing made no progress for %d seconds and was given up.", Int(stallLimit)),
+        _ work: @escaping @Sendable (StallWatchdog) throws -> T
+    ) async throws -> T {
+        let boxed: SendableBox<T> = try await withCheckedThrowingContinuation { continuation in
+            let gate = OnceGate()
+            let watchdog = StallWatchdog(limit: limit)
+            watchdog.start {
+                if gate.claim() {
+                    RecLog.write("Watchdog: \(stallMessage)")
+                    continuation.resume(throwing: RecordingError(stallMessage))
+                }
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { SendableBox(try work(watchdog)) }
+                watchdog.stop()
+                if gate.claim() {
+                    continuation.resume(with: result)
+                }
+            }
+        }
+        return boxed.value
+    }
+
+    /// Closes `writer`, throwing if it hangs without completing within `timeout` seconds.
+    static func finishWriting(_ writer: AVAssetWriter, timeout: TimeInterval = 120) async throws {
+        let box = SendableBox(writer)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let gate = OnceGate()
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler {
+                timer.cancel()
+                if gate.claim() {
+                    RecLog.write("Writer finishWriting timed out after \(Int(timeout)) s")
+                    continuation.resume(throwing: RecordingError("Closing the recording timed out."))
+                }
+            }
+            timer.resume()
+            box.value.finishWriting {
+                timer.cancel()
+                if gate.claim() {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     /// The audio tracks of a recording: the system audio (the tap's, when there is a backup), the backup of the
     /// system audio, the call tap's audio, the microphone. Told by their titles (`MovieWriter.TrackTitle`); in a
     /// file without titles, one written before there were any, by their order: system audio, then microphone; with
@@ -167,15 +318,18 @@ enum RecordingMixer {
         for track in [system, layout.backup, call, separate ? nil : layout.microphone].compactMap({ $0 }) {
             // A tap's track where the mix has it
             let moved = track === system ? Double(tapShift) / sampleRate : track === call ? Double(callShift) / sampleRate : 0
-            end = max(end, CMTimeGetSeconds(try await track.load(.timeRange).end) - moved)
+            let trackEnd = CMTimeGetSeconds(try await track.load(.timeRange).end)
+            if trackEnd.isFinite { end = max(end, trackEnd - moved) }
         }
-        let frames = Int64((end * sampleRate).rounded())
+        guard let frames = frameIndex(seconds: end), frames >= 0 else {
+            throw RecordingError("The recording has no valid audio length.")
+        }
 
         // How loud each side is, and with that its gain; the microphone kept apart is copied, not mixed
         var leveling: VoiceLeveling.Applied?
         if levelVoices && !separate {
-            let measured = try loudness(of: asset, system: system, backup: layout.backup, call: call, microphone: layout.microphone, tapShift: tapShift,
-                                        callShift: callShift, tapGain: tapGain, frames: frames)
+            let measured = try await loudness(of: asset, system: system, backup: layout.backup, call: call, microphone: layout.microphone, tapShift: tapShift,
+                                              callShift: callShift, tapGain: tapGain, frames: frames)
             leveling = VoiceLeveling.Applied(system: VoiceLeveling.Side(measured.system), microphone: measured.microphone.map { VoiceLeveling.Side($0) })
         }
         let systemScale = leveling?.system.factor ?? 1
@@ -226,9 +380,9 @@ enum RecordingMixer {
         guard writer.canAdd(videoInput), writer.canAdd(audioInput) else { throw RecordingError("The mixed recording cannot be written in this format.") }
         writer.add(videoInput)
         writer.add(audioInput)
-        var pairs: [(next: () -> CMSampleBuffer?, input: AVAssetWriterInput)] = [
-            ({ videoOutput.copyNextSampleBuffer() }, videoInput),
-            ({ mixed.next() }, audioInput),
+        var pairs: [CopyPair] = [
+            CopyPair(next: { videoOutput.copyNextSampleBuffer() }, input: videoInput, failed: { false }),
+            CopyPair(next: { mixed.next() }, input: audioInput, failed: { mixed.failed }),
         ]
         if let microphoneOutput {
             audioInput.metadata = [MovieWriter.titleItem(MovieWriter.TrackTitle.system)]
@@ -237,7 +391,7 @@ enum RecordingMixer {
             input.metadata = [MovieWriter.titleItem(MovieWriter.TrackTitle.microphone)]
             guard writer.canAdd(input) else { throw RecordingError("The mixed recording cannot be written in this format.") }
             writer.add(input)
-            pairs.append(({ microphoneOutput.copyNextSampleBuffer() }, input))
+            pairs.append(CopyPair(next: { microphoneOutput.copyNextSampleBuffer() }, input: input, failed: { false }))
         }
 
         guard reader.startReading() else { throw reader.error ?? RecordingError("The recording could not be read.") }
@@ -247,15 +401,10 @@ enum RecordingMixer {
         }
         writer.startSession(atSourceTime: .zero)
 
-        var lastPercent = -1
+        let progressTracker = ProgressTracker(seconds: seconds, progress: progress)
         let copied = await copy(pairs, reader: reader, writer: writer) { buffer, index in
             guard index == 0 else { return }
-            let percent = Int(max(0, min(1, CMTimeGetSeconds(buffer.presentationTimeStamp) / seconds)) * 100)
-            // Video samples come in decoding order, so their times do not only go up
-            if percent > lastPercent {
-                lastPercent = percent
-                progress(Double(percent) / 100)
-            }
+            progressTracker.update(buffer.presentationTimeStamp)
         }
         // Every state but "completed" is a failure: failed, cancelled, and anything unexpected
         guard copied == nil, reader.status == .completed, !mixed.failed else {
@@ -267,7 +416,7 @@ enum RecordingMixer {
         guard writer.status == .writing else {
             throw writer.error ?? RecordingError("The mixed recording could not be written.")
         }
-        await writer.finishWriting()
+        try await finishWriting(writer)
         guard writer.status == .completed else {
             throw writer.error ?? RecordingError("The mixed recording could not be closed.")
         }
@@ -282,42 +431,53 @@ enum RecordingMixer {
 
     /// The loudness of each side of a recording over its whole length, as the mix takes them: the system audio from
     /// the tap (moved by `tapShift`), its backup and, when the mix takes it (`call`, moved by `callShift`), the call
-    /// tap by `tapGain`, and the microphone. One pass over the tracks, a piece at a time.
+    /// tap by `tapGain`, and the microphone. One pass over the tracks, a piece at a time, off the cooperative pool.
     private static func loudness(of asset: AVAsset, system: AVAssetTrack, backup: AVAssetTrack?, call: AVAssetTrack?, microphone: AVAssetTrack?, tapShift: Int64,
-                                 callShift: Int64, tapGain: GainCurve?, frames: Int64) throws -> (system: LoudnessMeter.Reading, microphone: LoudnessMeter.Reading?) {
-        let reader = try AVAssetReader(asset: asset)
-        func pcm(_ track: AVAssetTrack, earlier: Int64 = 0) throws -> TrackPCM {
-            let output = AVAssetReaderTrackOutput(track: track, outputSettings: trackSettings)
-            output.alwaysCopiesSampleData = false
-            guard reader.canAdd(output) else { throw RecordingError("The audio cannot be read to measure its loudness.") }
-            reader.add(output)
-            return TrackPCM(output, earlier: earlier)
+                                 callShift: Int64, tapGain: GainCurve?, frames: Int64) async throws -> (system: LoudnessMeter.Reading, microphone: LoudnessMeter.Reading?) {
+        let handles = SendableBox((asset: asset, system: system, backup: backup, call: call, microphone: microphone, tapGain: tapGain))
+        return try await runWithWatchdog { watchdog in
+            let (asset, system, backup, call, microphone, tapGain) = handles.value
+            let reader = try AVAssetReader(asset: asset)
+            func pcm(_ track: AVAssetTrack, earlier: Int64 = 0) throws -> TrackPCM {
+                let output = AVAssetReaderTrackOutput(track: track, outputSettings: trackSettings)
+                output.alwaysCopiesSampleData = false
+                guard reader.canAdd(output) else { throw RecordingError("The audio cannot be read to measure its loudness.") }
+                reader.add(output)
+                return TrackPCM(output, earlier: earlier)
+            }
+            var systemParts = [MixedAudio.Part(track: try pcm(system, earlier: tapShift), gain: tapGain, complement: false)]
+            if let backup { systemParts.append(MixedAudio.Part(track: try pcm(backup), gain: tapGain, complement: true)) }
+            if let call { systemParts.append(MixedAudio.Part(track: try pcm(call, earlier: callShift), gain: tapGain, complement: true)) }
+            let microphoneParts = try microphone.map { [MixedAudio.Part(track: try pcm($0), gain: nil, complement: false)] }
+            guard let systemSum = MixedAudio(parts: systemParts, frames: frames) else { throw RecordingError("The audio cannot be read to measure its loudness.") }
+            var microphoneSum: MixedAudio?
+            if let microphoneParts {
+                guard let sum = MixedAudio(parts: microphoneParts, frames: frames) else { throw RecordingError("The audio cannot be read to measure its loudness.") }
+                microphoneSum = sum
+            }
+            guard reader.startReading() else { throw reader.error ?? RecordingError("The audio cannot be read to measure its loudness.") }
+            let readerBox = SendableBox(reader)
+            watchdog.setCancelAction { readerBox.value.cancelReading() }
+            defer { watchdog.setCancelAction(nil) }
+            let measured = try readings(system: systemSum, microphone: microphoneSum, watchdog: watchdog)
+            guard reader.status == .completed else { throw reader.error ?? RecordingError("The audio cannot be read to measure its loudness.") }
+            return measured
         }
-        var systemParts = [MixedAudio.Part(track: try pcm(system, earlier: tapShift), gain: tapGain, complement: false)]
-        if let backup { systemParts.append(MixedAudio.Part(track: try pcm(backup), gain: tapGain, complement: true)) }
-        if let call { systemParts.append(MixedAudio.Part(track: try pcm(call, earlier: callShift), gain: tapGain, complement: true)) }
-        let microphoneParts = try microphone.map { [MixedAudio.Part(track: try pcm($0), gain: nil, complement: false)] }
-        guard let systemSum = MixedAudio(parts: systemParts, frames: frames) else { throw RecordingError("The audio cannot be read to measure its loudness.") }
-        var microphoneSum: MixedAudio?
-        if let microphoneParts {
-            guard let sum = MixedAudio(parts: microphoneParts, frames: frames) else { throw RecordingError("The audio cannot be read to measure its loudness.") }
-            microphoneSum = sum
-        }
-        guard reader.startReading() else { throw reader.error ?? RecordingError("The audio cannot be read to measure its loudness.") }
-        let measured = readings(system: systemSum, microphone: microphoneSum)
-        guard reader.status == .completed else { throw reader.error ?? RecordingError("The audio cannot be read to measure its loudness.") }
-        return measured
     }
 
     /// The loudness of two sums read to their ends: the system audio's and, when there is one, the microphone's
-    private static func readings(system: MixedAudio, microphone: MixedAudio?) -> (system: LoudnessMeter.Reading, microphone: LoudnessMeter.Reading?) {
+    private static func readings(system: MixedAudio, microphone: MixedAudio?, watchdog: StallWatchdog? = nil) throws -> (system: LoudnessMeter.Reading, microphone: LoudnessMeter.Reading?) {
         var systemMeter = LoudnessMeter(rate: sampleRate, channels: 2)
         var microphoneMeter = LoudnessMeter(rate: sampleRate, channels: 2)
         // Piece by piece from both, so that neither track is read far ahead of the other
         var more = true
         while more {
+            if watchdog?.didStall == true {
+                throw RecordingError(String(format: "Measuring loudness made no progress for %d seconds and was given up.", Int(stallLimit)))
+            }
             more = system.sum { systemMeter.add($0, frames: $1) }
             if let microphone, microphone.sum({ microphoneMeter.add($0, frames: $1) }) { more = true }
+            watchdog?.noteProgress()
         }
         return (systemMeter.reading, microphone == nil ? nil : microphoneMeter.reading)
     }
@@ -339,42 +499,50 @@ enum RecordingMixer {
     /// added to the backup's. A call tap's track without sound changes nothing.
     private static func choose(tap: AVAssetTrack, backup: AVAssetTrack, call: AVAssetTrack?, in asset: AVAsset, spans: TapSpans?,
                                align: Bool = true) async throws -> Chosen {
-        let tapLevels = try blockLevels(of: tap, in: asset)
-        let backupLevels = try blockLevels(of: backup, in: asset)
-        let end = max(CMTimeGetSeconds(try await tap.load(.timeRange).end), CMTimeGetSeconds(try await backup.load(.timeRange).end))
-        var alignment = SystemAudioAlignment.Measurement.none
-        if align {
-            alignment = try SystemAudioAlignment.measure(tap: tapLevels, backup: backupLevels, duration: end, rate: sampleRate) { source, first, count in
-                try samples(of: source == .tap ? tap : backup, in: asset, from: first, count: count)
-            }
-        }
-        var callLevels = [Float]()
-        var callAlignment: SystemAudioAlignment.Measurement?
-        if let call {
-            let levels = try blockLevels(of: call, in: asset)
-            if levels.contains(where: { $0 > SystemAudioChoice.signal }) {
-                callLevels = levels
-                var measured = SystemAudioAlignment.Measurement.none
-                if align {
-                    // The call tap's track in the tap's place, the tap's in the backup's: how much later the call
-                    // tap has the sound than the tap. The windows are spread over the call, not over the recording.
-                    measured = try SystemAudioAlignment.measure(tap: levels, backup: tapLevels, duration: end, rate: sampleRate,
-                                                                within: SystemAudioAlignment.extent(of: levels)) { source, first, count in
-                        try samples(of: source == .tap ? call : tap, in: asset, from: first, count: count)
-                    }
+        let tapEnd = CMTimeGetSeconds(try await tap.load(.timeRange).end)
+        let backupEnd = CMTimeGetSeconds(try await backup.load(.timeRange).end)
+        let end = max(tapEnd.isFinite ? tapEnd : 0, backupEnd.isFinite ? backupEnd : 0)
+        let handles = SendableBox((tap: tap, backup: backup, call: call, asset: asset, spans: spans))
+        return try await runWithWatchdog { watchdog in
+            let (tap, backup, call, asset, spans) = handles.value
+            let tapLevels = try blockLevels(of: tap, in: asset, maxSeconds: end, watchdog: watchdog)
+            let backupLevels = try blockLevels(of: backup, in: asset, maxSeconds: end, watchdog: watchdog)
+            var alignment = SystemAudioAlignment.Measurement.none
+            if align {
+                alignment = try SystemAudioAlignment.measure(tap: tapLevels, backup: backupLevels, duration: end, rate: sampleRate) { source, first, count in
+                    watchdog.noteProgress()
+                    return try samples(of: source == .tap ? tap : backup, in: asset, from: first, count: count, watchdog: watchdog)
                 }
-                callAlignment = measured
             }
+            var callLevels = [Float]()
+            var callAlignment: SystemAudioAlignment.Measurement?
+            if let call {
+                let levels = try blockLevels(of: call, in: asset, maxSeconds: end, watchdog: watchdog)
+                if levels.contains(where: { $0 > SystemAudioChoice.signal }) {
+                    callLevels = levels
+                    var measured = SystemAudioAlignment.Measurement.none
+                    if align {
+                        // The call tap's track in the tap's place, the tap's in the backup's: how much later the call
+                        // tap has the sound than the tap. The windows are spread over the call, not over the recording.
+                        measured = try SystemAudioAlignment.measure(tap: levels, backup: tapLevels, duration: end, rate: sampleRate,
+                                                                    within: SystemAudioAlignment.extent(of: levels)) { source, first, count in
+                            watchdog.noteProgress()
+                            return try samples(of: source == .tap ? call : tap, in: asset, from: first, count: count, watchdog: watchdog)
+                        }
+                    }
+                    callAlignment = measured
+                }
+            }
+            let offset = alignment.offset ?? 0, callOffset = callAlignment?.offset ?? 0
+            let segments = SystemAudioChoice.plan(tap: tapLevels, backup: backupLevels, spans: spans, duration: end, offset: offset, call: callLevels, callOffset: callOffset)
+            let stretches = SystemAudioChoice.callStretches(segments, call: callLevels, shift: offset + callOffset)
+            return Chosen(segments: segments, alignment: alignment, callStretches: stretches, callAlignment: callAlignment)
         }
-        let offset = alignment.offset ?? 0, callOffset = callAlignment?.offset ?? 0
-        let segments = SystemAudioChoice.plan(tap: tapLevels, backup: backupLevels, spans: spans, duration: end, offset: offset, call: callLevels, callOffset: callOffset)
-        let stretches = SystemAudioChoice.callStretches(segments, call: callLevels, shift: offset + callOffset)
-        return Chosen(segments: segments, alignment: alignment, callStretches: stretches, callAlignment: callAlignment)
     }
 
     /// `count` frames of a track from frame `first` on (which may be before its start), the two channels added up
     /// to one, each buffer at its own time; silence where the track has nothing
-    private static func samples(of track: AVAssetTrack, in asset: AVAsset, from first: Int64, count: Int) throws -> [Float] {
+    private static func samples(of track: AVAssetTrack, in asset: AVAsset, from first: Int64, count: Int, watchdog: StallWatchdog? = nil) throws -> [Float] {
         var mono = [Float](repeating: 0, count: max(0, count))
         let start = max(0, first), end = first + Int64(count)
         guard end > start else { return mono }
@@ -386,10 +554,19 @@ enum RecordingMixer {
         let scale = CMTimeScale(sampleRate)
         reader.timeRange = CMTimeRange(start: CMTime(value: start, timescale: scale), duration: CMTime(value: end - start, timescale: scale))
         guard reader.startReading() else { throw reader.error ?? RecordingError("The audio cannot be read to compare its sources.") }
+        let readerBox = SendableBox(reader)
+        watchdog?.setCancelAction { readerBox.value.cancelReading() }
+        defer { watchdog?.setCancelAction(nil) }
         var incoming = [Float]()
         while let buffer = output.copyNextSampleBuffer() {
+            if watchdog?.didStall == true {
+                reader.cancelReading()
+                throw RecordingError("Comparing audio sources timed out.")
+            }
+            watchdog?.noteProgress()
             guard let frames = TrackPCM.copy(buffer, into: &incoming) else { continue }
-            let at = Int64((CMTimeGetSeconds(buffer.presentationTimeStamp) * sampleRate).rounded()) - first
+            guard let ptsFrame = frameIndex(seconds: CMTimeGetSeconds(buffer.presentationTimeStamp)) else { continue }
+            let at = ptsFrame - first
             for frame in 0..<frames {
                 let index = at + Int64(frame)
                 if index >= 0 && index < Int64(count) { mono[Int(index)] = incoming[frame * 2] + incoming[frame * 2 + 1] }
@@ -400,18 +577,26 @@ enum RecordingMixer {
     }
 
     /// The RMS level of a track, all channels, every `SystemAudioChoice.block` seconds from the start of the file
-    static func blockLevels(of track: AVAssetTrack, in asset: AVAsset) throws -> [Float] {
+    static func blockLevels(of track: AVAssetTrack, in asset: AVAsset, maxSeconds: Double? = nil, watchdog: StallWatchdog? = nil) throws -> [Float] {
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: trackSettings)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw RecordingError("The audio cannot be read to choose its sources.") }
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? RecordingError("The audio cannot be read to choose its sources.") }
-        var levels = BlockLevels(rate: sampleRate)
+        let readerBox = SendableBox(reader)
+        watchdog?.setCancelAction { readerBox.value.cancelReading() }
+        defer { watchdog?.setCancelAction(nil) }
+        var levels = BlockLevels(rate: sampleRate, maxSeconds: maxSeconds)
         var samples = [Float]()
         while let buffer = output.copyNextSampleBuffer() {
+            if watchdog?.didStall == true {
+                reader.cancelReading()
+                throw RecordingError("Reading audio levels timed out.")
+            }
+            watchdog?.noteProgress()
             guard let count = TrackPCM.copy(buffer, into: &samples) else { continue }
-            let first = Int64((CMTimeGetSeconds(buffer.presentationTimeStamp) * sampleRate).rounded())
+            guard let first = frameIndex(seconds: CMTimeGetSeconds(buffer.presentationTimeStamp)) else { continue }
             samples.withUnsafeBufferPointer { levels.add($0, frames: count, channels: 2, at: first) }
         }
         guard reader.status == .completed else { throw reader.error ?? RecordingError("The audio cannot be read to choose its sources.") }
@@ -420,19 +605,51 @@ enum RecordingMixer {
 
     /// How long the copy may go without moving a single sample before it is given up
     static let stallLimit: TimeInterval = 60
+
+    /// One source/destination pair for `copy`
+    private struct CopyPair: @unchecked Sendable {
+        let next: () -> CMSampleBuffer?
+        let input: AVAssetWriterInput
+        let failed: () -> Bool
+    }
+
+    /// Monotonic progress reporter owned by the serial copy queue
+    private final class ProgressTracker: @unchecked Sendable {
+        private let seconds: Double
+        private let progress: (Double) -> Void
+        private var lastPercent = -1
+
+        init(seconds: Double, progress: @escaping (Double) -> Void) {
+            self.seconds = seconds
+            self.progress = progress
+        }
+
+        func update(_ pts: CMTime) {
+            let time = CMTimeGetSeconds(pts)
+            guard time.isFinite, seconds > 0 else { return }
+            let percent = Int(max(0, min(1, time / seconds)) * 100)
+            // Video samples come in decoding order, so their times do not only go up
+            if percent > lastPercent {
+                lastPercent = percent
+                progress(Double(percent) / 100)
+            }
+        }
+    }
+
     /// What the copy and its watchdog share: they run on different queues
-    private final class CopyState {
+    private final class CopyState: @unchecked Sendable {
         private let lock = NSLock()
+        private var stopping = false
         private var result: String??
         private var activity = DispatchTime.now().uptimeNanoseconds
         private let continuation: CheckedContinuation<String?, Never>
 
         init(_ continuation: CheckedContinuation<String?, Never>) { self.continuation = continuation }
 
-        /// Whether the copy has ended, one way or the other
+        /// Whether the copy has ended or been asked to stop by the watchdog
         var isOver: Bool {
             lock.lock(); defer { lock.unlock() }
-            return result != nil
+            return stopping || result != nil
         }
 
         func noteActivity() {
@@ -446,57 +663,84 @@ enum RecordingMixer {
             return now > activity ? Double(now - activity) / 1_000_000_000 : 0
         }
 
+        /// Signals the copy queue to stop appending before resuming the caller. Returns true for the first caller.
+        func requestStop() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if stopping || result != nil { return false }
+            stopping = true
+            return true
+        }
+
         /// Ends the wait with `failure` (nil for success). Only the first call counts; returns whether this was it.
         @discardableResult
         func end(_ failure: String?) -> Bool {
             lock.lock()
             let first = result == nil
-            if first { result = .some(failure) }
+            if first {
+                stopping = true
+                result = .some(failure)
+            }
             lock.unlock()
             if first { continuation.resume(returning: failure) }
             return first
         }
     }
 
+    /// Bookkeeping owned exclusively by the serial `Holdfast.mix` queue
+    private final class QueueCopyState: @unchecked Sendable {
+        var remaining: Int
+        var ended: [Bool]
+
+        init(count: Int) {
+            remaining = count
+            ended = [Bool](repeating: false, count: count)
+        }
+    }
+
     /// Moves every sample of each source (a reader output, the mixed audio) to its writer input. Returns nil when all of them have reached
-    /// their end, and what went wrong otherwise: at once when an append fails, and from a watchdog when the writer
+    /// their end, and what went wrong otherwise: at once when an append fails or a source reports failure, and from a watchdog when the writer
     /// or the reader has failed or no sample has moved for `stallLimit` seconds. The copy runs on one serial queue,
     /// which owns its bookkeeping. The watchdog runs on another, because a read that hangs would hold up the first;
-    /// without it a writer that stops asking for data would leave the caller waiting for ever.
-    private static func copy(_ pairs: [(next: () -> CMSampleBuffer?, input: AVAssetWriterInput)], reader: AVAssetReader, writer: AVAssetWriter, each: @escaping (CMSampleBuffer, Int) -> Void) async -> String? {
+    /// without it a writer that stops asking for data would leave the caller waiting for ever. Before returning on
+    /// failure, the copy queue is drained (bounded by a short grace window) so the caller can cancel the writer safely.
+    private static func copy(_ pairs: [CopyPair], reader: AVAssetReader, writer: AVAssetWriter, each: @escaping @Sendable (CMSampleBuffer, Int) -> Void) async -> String? {
         let queue = DispatchQueue(label: "Holdfast.mix")
-        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "Holdfast.mix.watchdog"))
+        let watchdogQueue = DispatchQueue(label: "Holdfast.mix.watchdog")
+        let watchdog = DispatchSource.makeTimerSource(queue: watchdogQueue)
+        let readerBox = SendableBox(reader)
+        let writerBox = SendableBox(writer)
         let failure = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
             let state = CopyState(continuation)
-            var remaining = pairs.count
-            var ended = [Bool](repeating: false, count: pairs.count)
+            let queueState = QueueCopyState(count: pairs.count)
             // On the copy queue
-            func end(_ index: Int, failure: String?) {
+            @Sendable func finishPair(_ index: Int, failure: String?) {
                 // Once the wait is over the caller owns the writer (and may be cancelling it): hands off
                 guard !state.isOver else { return }
-                if !ended[index] {
-                    ended[index] = true
-                    pairs[index].input.markAsFinished()
-                    remaining -= 1
+                if !queueState.ended[index] {
+                    queueState.ended[index] = true
+                    if failure == nil {
+                        pairs[index].input.markAsFinished()
+                    }
+                    queueState.remaining -= 1
                 }
                 if let failure = failure {
-                    reader.cancelReading()
+                    readerBox.value.cancelReading()
                     state.end(failure)
-                } else if remaining == 0 {
+                } else if queueState.remaining == 0 {
                     state.end(nil)
                 }
             }
             for (index, pair) in pairs.enumerated() {
-                let (next, input) = pair
-                input.requestMediaDataWhenReady(on: queue) {
-                    while !ended[index] && !state.isOver && input.isReadyForMoreMediaData {
-                        guard let buffer = next() else {
-                            end(index, failure: nil)
+                pair.input.requestMediaDataWhenReady(on: queue) {
+                    while !queueState.ended[index] && !state.isOver && pair.input.isReadyForMoreMediaData {
+                        guard let buffer = pair.next() else {
+                            let failure = pair.failed() ? "The audio could not be mixed." : nil
+                            finishPair(index, failure: failure)
                             return
                         }
                         guard !state.isOver else { return }
-                        guard input.append(buffer) else {
-                            end(index, failure: "The mixed recording could not be written.")
+                        guard pair.input.append(buffer) else {
+                            finishPair(index, failure: "The mixed recording could not be written.")
                             return
                         }
                         state.noteActivity()
@@ -508,22 +752,58 @@ enum RecordingMixer {
             watchdog.setEventHandler {
                 guard !state.isOver else { return }
                 var problem: String?
-                if writer.status == .failed {
+                var stalled = false
+                if writerBox.value.status == .failed {
                     problem = "The mixed recording could not be written."
-                } else if reader.status == .failed {
+                } else if readerBox.value.status == .failed {
                     problem = "The recording could not be read."
                 } else if state.idleSeconds > stallLimit {
                     problem = String(format: "Mixing made no progress for %d seconds and was given up.", Int(stallLimit))
+                    stalled = true
                 }
-                guard let problem = problem, state.end(problem) else { return }
-                RecLog.write("Mix watchdog: \(problem) writer: \(String(describing: writer.error)), reader: \(String(describing: reader.error))")
-                // Lets a read that is still waiting return
-                reader.cancelReading()
+                guard let problem, state.requestStop() else { return }
+                RecLog.write("Mix watchdog: \(problem) writer: \(String(describing: writerBox.value.error)), reader: \(String(describing: readerBox.value.error))")
+                if stalled {
+                    // Unblock a read that is wedged on the copy queue
+                    readerBox.value.cancelReading()
+                }
+                // Let any in-flight callback on `queue` finish before resuming the caller (which calls cancelWriting)
+                queue.async {
+                    if !stalled { readerBox.value.cancelReading() }
+                    state.end(problem)
+                }
+                // Last-resort fallback if `queue` stays wedged inside a CoreMedia call
+                watchdogQueue.asyncAfter(deadline: .now() + 2) {
+                    readerBox.value.cancelReading()
+                    state.end(problem)
+                }
             }
             watchdog.resume()
         }
         watchdog.cancel()
+        // Wait briefly for `queue` to finish its active block before returning so `mix()` never races `cancelWriting()`
+        if failure != nil {
+            await drainQueue(queue, timeout: 2)
+        }
         return failure
+    }
+
+    /// Waits for `queue` to finish any currently running block, bounded by `timeout` seconds.
+    private static func drainQueue(_ queue: DispatchQueue, timeout: TimeInterval) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = OnceGate()
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler {
+                timer.cancel()
+                if gate.claim() { continuation.resume() }
+            }
+            timer.resume()
+            queue.async {
+                timer.cancel()
+                if gate.claim() { continuation.resume() }
+            }
+        }
     }
 
     // MARK: - The two files of a .qma package
@@ -574,11 +854,10 @@ enum RecordingMixer {
                            settings: [String: Any]) async throws -> VoiceLeveling.Applied? {
         let files = [try await PackageFile(system), try await PackageFile(microphone)]
         let levels = [volumes.system, volumes.microphone]
-        // Reading and writing block for as long as they take, so on a thread of their own rather than one of the pool's
-        return try await withCheckedThrowingContinuation { (done: CheckedContinuation<VoiceLeveling.Applied?, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                done.resume(with: Result { try render(files, volumes: levels, levelVoices: levelVoices, to: output, settings: settings) })
-            }
+        let box = SendableBox((files: files, settings: settings))
+        // Reading and writing block for as long as they take, so on a thread of their own under a stall watchdog
+        return try await runWithWatchdog { watchdog in
+            try render(box.value.files, volumes: levels, levelVoices: levelVoices, to: output, settings: box.value.settings, watchdog: watchdog)
         }
     }
 
@@ -587,20 +866,20 @@ enum RecordingMixer {
     /// (`mixPackage`) uses the same, and the player plays the two files at these gains.
     static func packageLeveling(system: URL, microphone: URL) async throws -> VoiceLeveling.Applied {
         let files = [try await PackageFile(system), try await PackageFile(microphone)]
-        return try await withCheckedThrowingContinuation { (done: CheckedContinuation<VoiceLeveling.Applied, Error>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                done.resume(with: Result { try leveling(of: files, frames: mixFrames(of: files)) })
-            }
+        let box = SendableBox(files)
+        return try await runWithWatchdog { watchdog in
+            try leveling(of: box.value, frames: mixFrames(of: box.value), watchdog: watchdog)
         }
     }
 
     /// The length of a package's mix in frames: that of its longer file
     private static func mixFrames(of files: [PackageFile]) -> Int64 {
-        return Int64(((files.map(\.seconds).max() ?? 0) * sampleRate).rounded())
+        let longest = files.map(\.seconds).filter(\.isFinite).max() ?? 0
+        return max(0, frameIndex(seconds: longest) ?? 0)
     }
 
     /// Each side of a package measured by itself, one pass over both files
-    private static func leveling(of files: [PackageFile], frames: Int64) throws -> VoiceLeveling.Applied {
+    private static func leveling(of files: [PackageFile], frames: Int64, watchdog: StallWatchdog? = nil) throws -> VoiceLeveling.Applied {
         let failure = RecordingError("The audio cannot be read to measure its loudness.")
         guard files.count == 2 else { throw failure }
         let opened = try files.map { try $0.open() }
@@ -612,7 +891,10 @@ enum RecordingMixer {
                 throw file.reader.error ?? failure
             }
         }
-        let measured = readings(system: systemSum, microphone: microphoneSum)
+        let readersBox = SendableBox(opened.map(\.reader))
+        watchdog?.setCancelAction { readersBox.value.forEach { $0.cancelReading() } }
+        defer { watchdog?.setCancelAction(nil) }
+        let measured = try readings(system: systemSum, microphone: microphoneSum, watchdog: watchdog)
         for file in opened where file.reader.status != .completed {
             opened.forEach { $0.reader.cancelReading() }
             throw file.reader.error ?? failure
@@ -621,14 +903,14 @@ enum RecordingMixer {
     }
 
     /// The package mix itself (`mixPackage`), which blocks while it reads and writes
-    private static func render(_ files: [PackageFile], volumes: [Float], levelVoices: Bool, to output: URL, settings: [String: Any]) throws -> VoiceLeveling.Applied? {
+    private static func render(_ files: [PackageFile], volumes: [Float], levelVoices: Bool, to output: URL, settings: [String: Any], watchdog: StallWatchdog? = nil) throws -> VoiceLeveling.Applied? {
         let failure = RecordingError("The audio could not be mixed.")
         guard files.count == 2, volumes.count == 2, let longer = files.max(by: { $0.seconds < $1.seconds }),
               let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2),
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(MixedAudio.chunk)) else { throw failure }
         let frames = mixFrames(of: files)
         var applied: VoiceLeveling.Applied?
-        if levelVoices { applied = try leveling(of: files, frames: frames) }
+        if levelVoices { applied = try leveling(of: files, frames: frames, watchdog: watchdog) }
         // Each file's level in the mix: its volume, and with "Level Voices" its side's gain as well
         let scales = [volumes[0] * (applied?.system.factor ?? 1), volumes[1] * (applied?.microphone?.factor ?? 1)]
         let opened = try files.map { try $0.open() }
@@ -641,10 +923,17 @@ enum RecordingMixer {
                 throw file.reader.error ?? failure
             }
         }
+        let readersBox = SendableBox(opened.map(\.reader))
+        watchdog?.setCancelAction { readersBox.value.forEach { $0.cancelReading() } }
+        defer { watchdog?.setCancelAction(nil) }
         var writing: Error?
         let capacity = Int(buffer.frameCapacity)
         // Piece by piece as the mix makes them, each written with its two channels apart
         while writing == nil, mixed.piece({ samples, count, _ in
+            if watchdog?.didStall == true {
+                writing = RecordingError(String(format: "Mixing made no progress for %d seconds and was given up.", Int(stallLimit)))
+                return
+            }
             guard let data = buffer.floatChannelData else {
                 writing = failure
                 return
@@ -664,6 +953,7 @@ enum RecordingMixer {
                 }
                 written += part
             }
+            watchdog?.noteProgress()
         }) {}
         // Closed here, not when it is released, so that a file that could not be finished fails the checks below
         outputFile.close()
@@ -675,8 +965,9 @@ enum RecordingMixer {
             opened.forEach { $0.reader.cancelReading() }
             throw file.reader.error ?? failure
         }
+        watchdog?.noteProgress()
         try verifyConversion(source: longer.url, output: output)
-        try checkTiming(of: output, sources: zip(files, scales).map { (url: $0.url, volume: $1) })
+        try checkTiming(of: output, sources: zip(files, scales).map { (url: $0.url, volume: $1) }, limited: applied != nil)
         applied?.limiterReduction = mixed.limiterReduction
         if let applied { RecLog.write("Level Voices: " + applied.text) }
         return applied
@@ -691,36 +982,46 @@ enum RecordingMixer {
     /// open or has no sound there changes nothing. Returns the stretches; throws, leaving `output` incomplete, when
     /// it cannot be written or is not as long as the longer of the tap's and the backup's files. Blocks while it renders, so not on the main thread.
     @discardableResult
-    static func mergeSystemAudio(tap: URL, backup: URL, call: URL? = nil, spans: TapSpans?, to output: URL, settings: [String: Any]) throws -> [SystemAudioChoice.Segment] {
+    static func mergeSystemAudio(tap: URL, backup: URL, call: URL? = nil, spans: TapSpans?, to output: URL, settings: [String: Any], watchdog: StallWatchdog? = nil) throws -> [SystemAudioChoice.Segment] {
         var files = try [tap, backup].map { try AVAudioFile(forReading: $0) }
+        var sourceURLs = [tap, backup]
         let format = files[0].processingFormat
         guard files[1].processingFormat == format, format.channelCount > 0, !format.isInterleaved else {
             throw RecordingError("The two system audio files are not in the same format.")
         }
         // The call tap's file is a help, never a reason to fail: one that cannot be used is left out
-        if let call, let file = try? AVAudioFile(forReading: call), file.processingFormat == format { files.append(file) }
+        if let call, let file = try? AVAudioFile(forReading: call), file.processingFormat == format {
+            files.append(file)
+            sourceURLs.append(call)
+        }
         let readBuffers = try files.map { _ in try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096)) }
+        let scratch = try require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
         // The levels, then the plan
         var levels = [[Float]]()
         for (file, buffer) in zip(files, readBuffers) {
-            var blocks = BlockLevels(rate: format.sampleRate)
+            var blocks = BlockLevels(rate: format.sampleRate, maxSeconds: Double(file.length) / format.sampleRate)
             var interleaved = [Float]()
             while file.framePosition < file.length {
+                if watchdog?.didStall == true {
+                    throw RecordingError(String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(stallLimit)))
+                }
                 let first = file.framePosition
                 try file.read(into: buffer, frameCount: 4096)
                 guard buffer.frameLength > 0 else { break }
                 interleave(buffer, into: &interleaved)
                 interleaved.withUnsafeBufferPointer { blocks.add($0, frames: Int(buffer.frameLength), channels: Int(format.channelCount), at: first) }
+                watchdog?.noteProgress()
             }
             levels.append(blocks.finish())
         }
         // How far apart the two files hold the same sound; the tap's goes into the merged file that much earlier
         let alignment = try SystemAudioAlignment.measure(tap: levels[0], backup: levels[1], duration: Double(max(files[0].length, files[1].length)) / format.sampleRate,
                                                          rate: format.sampleRate) { source, first, count in
-            try samples(of: files[source == .tap ? 0 : 1], into: readBuffers[source == .tap ? 0 : 1], from: first, count: count)
+            watchdog?.noteProgress()
+            return try samples(of: files[source == .tap ? 0 : 1], into: readBuffers[source == .tap ? 0 : 1], from: first, count: count)
         }
         let shift = AVAudioFramePosition(((alignment.offset ?? 0) * format.sampleRate).rounded())
-        let frames = max(files[0].length - shift, files[1].length)
+        var frames = max(0, max(files[0].length - shift, files[1].length))
         // The call tap's audio, when its file has any: how far it is from the tap's
         var callLevels = [Float]()
         var callAlignment: SystemAudioAlignment.Measurement?
@@ -728,13 +1029,17 @@ enum RecordingMixer {
             callLevels = levels[2]
             callAlignment = try SystemAudioAlignment.measure(tap: levels[2], backup: levels[0], duration: Double(max(files[0].length, files[2].length)) / format.sampleRate,
                                                              rate: format.sampleRate, within: SystemAudioAlignment.extent(of: levels[2])) { source, first, count in
-                try samples(of: files[source == .tap ? 2 : 0], into: readBuffers[source == .tap ? 2 : 0], from: first, count: count)
+                watchdog?.noteProgress()
+                return try samples(of: files[source == .tap ? 2 : 0], into: readBuffers[source == .tap ? 2 : 0], from: first, count: count)
             }
         }
         let callShift = shift + AVAudioFramePosition(((callAlignment?.offset ?? 0) * format.sampleRate).rounded())
         let segments = SystemAudioChoice.plan(tap: levels[0], backup: levels[1], spans: spans, duration: Double(frames) / format.sampleRate, offset: Double(shift) / format.sampleRate,
                                               call: callLevels, callOffset: callAlignment?.offset ?? 0)
         let callStretches = SystemAudioChoice.callStretches(segments, call: callLevels, shift: Double(callShift) / format.sampleRate)
+        if !callStretches.isEmpty, files.count > 2 {
+            frames = max(frames, files[2].length - callShift)
+        }
         let curve = SystemAudioChoice.tapGain(for: segments)
         RecLog.write("System audio alignment: " + alignment.text)
         RecLog.write("System audio of the sound-only recording: " + SystemAudioChoice.summary(segments) + (spans == nil ? " (the tap's spans were not known: it counts as alive throughout)" : ""))
@@ -752,20 +1057,25 @@ enum RecordingMixer {
         var cursor = 0
         var position: AVAudioFramePosition = 0
         while position < frames {
+            if watchdog?.didStall == true {
+                outputFile.close()
+                throw RecordingError(String(format: "Merging system audio made no progress for %d seconds and was given up.", Int(stallLimit)))
+            }
             let count = AVAudioFrameCount(min(4096, frames - position))
             // Where each file's frames begin in this piece, and how many it has for it
             var leads = [Int](), counts = [Int]()
             for (index, (file, buffer)) in zip(merged, readBuffers).enumerated() {
                 let from = position + shifts[index]
                 let first = max(0, from), end = min(file.length, from + AVAudioFramePosition(count))
-                buffer.frameLength = 0
+                let readCount: Int
                 if end > first {
-                    // Read on from where the last piece ended: a seek only when the file is not there
-                    if file.framePosition != first { file.framePosition = first }
-                    try file.read(into: buffer, frameCount: AVAudioFrameCount(end - first))
+                    readCount = try readExact(from: file, at: first, count: AVAudioFrameCount(end - first), into: buffer, scratch: scratch)
+                } else {
+                    buffer.frameLength = 0
+                    readCount = 0
                 }
                 leads.append(Int(first - from))
-                counts.append(Int(buffer.frameLength))
+                counts.append(readCount)
             }
             curve.values(from: position, count: Int(count), rate: format.sampleRate, cursor: &cursor, into: &gains)
             mixed.frameLength = count
@@ -790,10 +1100,39 @@ enum RecordingMixer {
             }
             try outputFile.write(from: mixed)
             position += AVAudioFramePosition(count)
+            watchdog?.noteProgress()
         }
         outputFile.close()
-        try verifyConversion(source: files[0].length >= files[1].length ? tap : backup, output: output)
+        let longestIndex = merged.enumerated().max { $0.element.length < $1.element.length }?.offset ?? 0
+        try verifyConversion(source: sourceURLs[longestIndex], output: output)
         return segments
+    }
+
+    /// Reads `wanted` frames starting at `first` from `file` into `buffer`, looping across short reads from compressed
+    /// decoders until `wanted` frames are filled or EOF is reached.
+    private static func readExact(from file: AVAudioFile, at first: AVAudioFramePosition, count wanted: AVAudioFrameCount, into buffer: AVAudioPCMBuffer, scratch: AVAudioPCMBuffer) throws -> Int {
+        buffer.frameLength = 0
+        guard wanted > 0 else { return 0 }
+        if file.framePosition != first { file.framePosition = first }
+        try file.read(into: buffer, frameCount: wanted)
+        var filled = Int(buffer.frameLength)
+        let target = Int(wanted)
+        guard filled > 0 && filled < target, let dest = buffer.floatChannelData, let src = scratch.floatChannelData else {
+            return filled
+        }
+        let channels = Int(buffer.format.channelCount)
+        while filled < target {
+            scratch.frameLength = 0
+            try file.read(into: scratch, frameCount: AVAudioFrameCount(target - filled))
+            let got = Int(scratch.frameLength)
+            guard got > 0 else { break }
+            for channel in 0..<channels {
+                dest[channel].advanced(by: filled).update(from: src[channel], count: got)
+            }
+            filled += got
+        }
+        buffer.frameLength = AVAudioFrameCount(filled)
+        return filled
     }
 
     /// `count` frames of an audio file from frame `first` on (which may be before its start), its channels added up to
@@ -839,24 +1178,41 @@ enum RecordingMixer {
     /// it was mixed at). A mix that starts late or early into its files still has their length, so only its sound
     /// tells: the loudness of its first 30 s, in 10 ms steps, must match what the sources add up to without an
     /// offset better than none. Sources without changes in loudness there pass, as there is nothing to tell from.
-    static func checkTiming(of output: URL, sources: [(url: URL, volume: Float)]) throws {
+    static func checkTiming(of output: URL, sources: [(url: URL, volume: Float)], limited: Bool = false) throws {
         let mixed = try envelope(of: output)
         let parts = try sources.map { source in try envelope(of: source.url).map { $0 * Double(source.volume) } }
         let count = max(mixed.count, parts.map(\.count).max() ?? 0)
+        let maximumOffset = min(Int(2 / timingStep), count / 4)
+        guard maximumOffset > 2 else { return }
         // Loudness adds up as power: the sources are not expected to cancel each other out
-        let expected = (0..<count).map { step in parts.reduce(0) { sum, part in step < part.count ? sum + part[step] * part[step] : sum }.squareRoot() }
+        let expected = (0..<count).map { step -> Double in
+            let sum = parts.reduce(0.0) { acc, part in step < part.count ? acc + part[step] * part[step] : acc }.squareRoot()
+            return limited ? min(sum, PeakLimiter.ceiling) : sum
+        }
+        let minimumOverlap = max(1, count / 2)
         /// Mean difference between the mix, moved by `offset` steps, and what is expected
         func difference(at offset: Int) -> Double {
             let first = max(0, -offset)
             let end = min(expected.count, mixed.count - offset)
-            guard first < end else { return .infinity }
-            return (first..<end).reduce(0) { $0 + abs(mixed[$1 + offset] - expected[$1]) } / Double(end - first)
+            let overlap = end - first
+            guard overlap >= minimumOverlap else { return .infinity }
+            var diff = 0.0
+            var energy = 0.0
+            for index in first..<end {
+                let m = mixed[index + offset], e = expected[index]
+                diff += abs(m - e)
+                energy += m * m + e * e
+            }
+            // An overlap of silence proves nothing about alignment
+            guard (energy / Double(overlap * 2)).squareRoot() > silence else { return .infinity }
+            return diff / Double(overlap)
         }
-        let maximumOffset = Int(2 / timingStep)
+        let zeroDifference = difference(at: 0)
+        guard zeroDifference.isFinite else { return }
         let differences = (-maximumOffset...maximumOffset).map { (offset: $0, difference: difference(at: $0)) }
         guard let best = differences.min(by: { $0.difference < $1.difference }) else { return }
         // Up to 20 ms is the encoder's doing; a match elsewhere that is better by half is no chance
-        if abs(best.offset) > 2 && best.difference < difference(at: 0) / 2 {
+        if abs(best.offset) > 2 && best.difference < zeroDifference / 2 {
             throw RecordingError(String(format: "The mixed audio is out of step with the recording by %.2f s.", Double(abs(best.offset)) * timingStep))
         }
     }
@@ -926,23 +1282,48 @@ enum RecordingMixer {
             throw RecordingError(String(format: "The mixed recording is %.1f s long, the recording %.1f s.", mixedSeconds, rawSeconds))
         }
         let rawVideoSeconds = CMTimeGetSeconds(try await raw.loadTracks(withMediaType: .video).first?.load(.timeRange).duration ?? .zero)
-        guard videoSeconds.isFinite, videoSeconds >= rawVideoSeconds - 1 else {
+        guard videoSeconds.isFinite, rawVideoSeconds.isFinite, videoSeconds >= rawVideoSeconds - 1 else {
             throw RecordingError("The video of the mixed recording is shorter than the recording.")
         }
         let layout = try await Layout.read(try await raw.loadTracks(withMediaType: .audio))
-        var rawAudioSeconds = 0.0
-        for track in layout.all { rawAudioSeconds = max(rawAudioSeconds, CMTimeGetSeconds(try await track.load(.timeRange).duration)) }
-        guard audioSeconds.isFinite, audioSeconds >= rawAudioSeconds - 1 else {
-            throw RecordingError("The audio of the mixed recording is shorter than the recording.")
-        }
-        guard let system = layout.system else { return }
         var used = plan ?? MixPlan(segments: [], separateMicrophone: false)
-        if plan == nil, let backup = layout.backup {
+        if plan == nil, let system = layout.system, let backup = layout.backup {
             let chosen = try await choose(tap: system, backup: backup, call: layout.call, in: raw, spans: nil, align: false)
             used.segments = chosen.segments
             used.callStretches = chosen.callStretches
         }
-        try checkLevels(layout, in: raw, mixed: mixedAudio, in: mixed, plan: used, seconds: rawSeconds)
+        // Compare `mixedAudio` only against the tracks that were actually mixed into it, accounting for alignment shifts
+        let tapOffset = used.alignment?.offset ?? 0
+        let callOffset = tapOffset + (used.callAlignment?.offset ?? 0)
+        var expectedMixedSeconds = 0.0
+        let mixedSources: [(track: AVAssetTrack, shift: Double)] = [
+            layout.system.map { ($0, tapOffset) },
+            layout.backup.map { ($0, 0) },
+            (!used.callStretches.isEmpty ? layout.call : nil).map { ($0, callOffset) },
+            (!separate ? layout.microphone : nil).map { ($0, 0) },
+        ].compactMap { $0 }
+        for (track, shift) in mixedSources {
+            let trackEnd = CMTimeGetSeconds(try await track.load(.timeRange).end)
+            if trackEnd.isFinite { expectedMixedSeconds = max(expectedMixedSeconds, trackEnd - shift) }
+        }
+        guard audioSeconds.isFinite, audioSeconds >= expectedMixedSeconds - 1 else {
+            throw RecordingError("The audio of the mixed recording is shorter than the recording.")
+        }
+        if separate, let rawMic = layout.microphone {
+            let rawMicSeconds = CMTimeGetSeconds(try await rawMic.load(.timeRange).duration)
+            let mixedMicSeconds = CMTimeGetSeconds(try await audio[1].load(.timeRange).duration)
+            guard rawMicSeconds.isFinite, mixedMicSeconds.isFinite, mixedMicSeconds >= rawMicSeconds - 1,
+                  mixedMicSeconds - videoSeconds <= maxAudioVideoDifference,
+                  videoSeconds - mixedMicSeconds <= shortfall else {
+                throw RecordingError(String(format: "The microphone track of the mixed recording is %.1f s long, the recording %.1f s.", mixedMicSeconds, rawMicSeconds))
+            }
+        }
+        guard layout.system != nil else { return }
+        let checkBox = SendableBox((layout: layout, raw: raw, mixedAudio: mixedAudio, mixed: mixed, plan: used))
+        try await runWithWatchdog { watchdog in
+            let v = checkBox.value
+            try checkLevels(v.layout, in: v.raw, mixed: v.mixedAudio, in: v.mixed, plan: v.plan, seconds: rawSeconds, watchdog: watchdog)
+        }
     }
 
     /// Throws unless `output`, an audio file converted from the audio file `source`, opens and is as long as
@@ -976,7 +1357,7 @@ enum RecordingMixer {
     /// A mix made with "Level Voices" is held to the same, with each side at the level its gain gives it; where
     /// the peaks of a window, at those gains, are over the limiter's ceiling, the mix may be lower by as much as
     /// the limiter can have taken off there and no more.
-    private static func checkLevels(_ layout: Layout, in raw: AVAsset, mixed: AVAssetTrack, in mixedAsset: AVAsset, plan: MixPlan, seconds: Double) throws {
+    private static func checkLevels(_ layout: Layout, in raw: AVAsset, mixed: AVAssetTrack, in mixedAsset: AVAsset, plan: MixPlan, seconds: Double, watchdog: StallWatchdog? = nil) throws {
         guard let system = layout.system else { return }
         let count = min(30, Int(seconds))
         guard count > 0 else { return }
@@ -986,24 +1367,44 @@ enum RecordingMixer {
         var systemOnly = 0, systemWrong = 0
         // The gains "Level Voices" gave the two sides, 1 without it
         let systemFactor = Double(plan.leveling?.system.factor ?? 1), microphoneFactor = Double(plan.leveling?.microphone?.factor ?? 1)
+        let tapOffset = plan.alignment?.offset ?? 0
+        let callOffset = tapOffset + (plan.callAlignment?.offset ?? 0)
+        // Include a 0.2 s pre-roll for peak measurement when Level Voices is on so limiter release tails are accounted for
+        let preRoll = plan.leveling != nil ? 0.2 : 0.0
+        func windowRange(start: Double, offset: Double = 0, preRoll: Double = 0) -> (range: CMTimeRange, rmsStart: Double?) {
+            let windowStart = max(0, start + offset)
+            let from = max(0, windowStart - preRoll)
+            let to = max(from, start + 1 + offset)
+            let range = CMTimeRange(start: CMTime(seconds: from, preferredTimescale: 48000), duration: CMTime(seconds: to - from, preferredTimescale: 48000))
+            return (range, preRoll > 0 ? windowStart : nil)
+        }
         for index in 0..<count {
+            if watchdog?.didStall == true {
+                throw RecordingError(String(format: "Verifying the mix made no progress for %d seconds and was given up.", Int(stallLimit)))
+            }
             let middle = (Double(index) + 0.5) * seconds / Double(count)
             let start = max(0, middle - 0.5)
-            let range = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 48000), duration: CMTime(seconds: 1, preferredTimescale: 48000))
+            let baseWindow = windowRange(start: start, preRoll: preRoll)
+            let mixWindow = windowRange(start: start)
             let sources = plan.sources(from: start, to: start + 1)
             var systemLevel = Level()
-            if sources.contains(.tap) { systemLevel = try level(of: system, in: raw, range: range) }
+            if sources.contains(.tap) {
+                let tapWindow = windowRange(start: start, offset: tapOffset, preRoll: preRoll)
+                systemLevel = try level(of: system, in: raw, range: tapWindow.range, rmsStart: tapWindow.rmsStart, watchdog: watchdog)
+            }
             if sources.contains(.backup), let backup = layout.backup {
-                var level = try level(of: backup, in: raw, range: range)
+                var backupLevel = try level(of: backup, in: raw, range: baseWindow.range, rmsStart: baseWindow.rmsStart, watchdog: watchdog)
                 // With the call tap's audio added there: two different sounds, whose powers add up
                 if let call = layout.call, plan.callStretches.contains(where: { $0.end > start && $0.start < start + 1 }) {
-                    let added = try self.level(of: call, in: raw, range: range)
-                    level = Level(rms: (level.rms * level.rms + added.rms * added.rms).squareRoot(), peak: level.peak + added.peak)
+                    let callWindow = windowRange(start: start, offset: callOffset, preRoll: preRoll)
+                    let added = try level(of: call, in: raw, range: callWindow.range, rmsStart: callWindow.rmsStart, watchdog: watchdog)
+                    backupLevel = Level(rms: (backupLevel.rms * backupLevel.rms + added.rms * added.rms).squareRoot(), peak: backupLevel.peak + added.peak)
                 }
-                systemLevel = Level(rms: max(systemLevel.rms, level.rms), peak: max(systemLevel.peak, level.peak))
+                systemLevel = Level(rms: max(systemLevel.rms, backupLevel.rms), peak: max(systemLevel.peak, backupLevel.peak))
             }
-            let microphoneLevel = try microphone.map { try level(of: $0, in: raw, range: range) } ?? Level()
-            let mixedLevel = try level(of: mixed, in: mixedAsset, range: range).rms
+            let microphoneLevel = try microphone.map { try level(of: $0, in: raw, range: baseWindow.range, rmsStart: baseWindow.rmsStart, watchdog: watchdog) } ?? Level()
+            let mixedLevel = try level(of: mixed, in: mixedAsset, range: mixWindow.range, watchdog: watchdog).rms
+            watchdog?.noteProgress()
             // What each side is in the mix
             let systemInMix = systemLevel.rms * systemFactor, microphoneInMix = microphoneLevel.rms * microphoneFactor
             // The least of it the limiter can have left
@@ -1036,34 +1437,43 @@ enum RecordingMixer {
         var peak = 0.0
     }
 
-    /// The level of all channels of `track` within `range`
-    private static func level(of track: AVAssetTrack, in asset: AVAsset, range: CMTimeRange) throws -> Level {
+    /// The level of all channels of `track` within `range` (stereo-upmixed at 48 kHz to match `mix()`).
+    /// When `rmsStart` is set, RMS is accumulated only from `rmsStart` onward while `peak` covers all of `range`.
+    private static func level(of track: AVAssetTrack, in asset: AVAsset, range: CMTimeRange, rmsStart: Double? = nil, watchdog: StallWatchdog? = nil) throws -> Level {
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: pcmSettings)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: trackSettings)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw RecordingError("The audio cannot be read to check the mix.") }
         reader.add(output)
         reader.timeRange = range
         guard reader.startReading() else { throw reader.error ?? RecordingError("The audio cannot be read to check the mix.") }
+        let readerBox = SendableBox(reader)
+        watchdog?.setCancelAction { readerBox.value.cancelReading() }
+        defer { watchdog?.setCancelAction(nil) }
         var sum = 0.0
         var count = 0
         var peak: Float = 0
         var samples = [Float]()
+        let rmsStartFrame = rmsStart.flatMap { frameIndex(seconds: $0) }
         while let buffer = output.copyNextSampleBuffer() {
-            guard let block = buffer.dataBuffer else { continue }
-            let length = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
-            guard length > 0 else { continue }
-            if samples.count < length { samples = [Float](repeating: 0, count: length) }
-            let status = samples.withUnsafeMutableBytes { bytes -> OSStatus in
-                guard let base = bytes.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length * MemoryLayout<Float>.size, destination: base)
+            guard let frames = TrackPCM.copy(buffer, into: &samples) else { continue }
+            let length = frames * 2
+            let firstFrame = frameIndex(seconds: CMTimeGetSeconds(buffer.presentationTimeStamp))
+            let rmsSkipFrames: Int
+            if let rmsStartFrame, let firstFrame {
+                rmsSkipFrames = firstFrame < rmsStartFrame ? Int(min(Int64(frames), rmsStartFrame - firstFrame)) : 0
+            } else {
+                rmsSkipFrames = 0
             }
-            guard status == kCMBlockBufferNoErr else { continue }
             for i in 0..<length {
-                sum += Double(samples[i]) * Double(samples[i])
-                peak = max(peak, abs(samples[i]))
+                let raw = samples[i]
+                guard raw.isFinite else { continue }
+                peak = max(peak, abs(raw))
+                if i >= rmsSkipFrames * 2 {
+                    sum += Double(raw) * Double(raw)
+                    count += 1
+                }
             }
-            count += length
         }
         guard reader.status == .completed else { throw reader.error ?? RecordingError("The audio cannot be read to check the mix.") }
         return Level(rms: count > 0 ? (sum / Double(count)).squareRoot() : 0, peak: Double(peak))
@@ -1109,23 +1519,36 @@ enum RecordingMixer {
 
 /// One audio track read as 48 kHz stereo float, interleaved, by the frame: `add` puts the frames of a range into a
 /// mix, each by its gain, placing every buffer the reader hands over at its own time (the tap's track `earlier`
-/// frames before it, where the backup has the same sound). Frames the track does not have
-/// (before its first buffer, after its end) count as silence. Used on one queue at a time.
+/// frames before it, where the backup has the same sound). Sparse gaps between buffers are emitted as virtual silence
+/// without allocating zeros, and tiny ±2-sample PTS rounding jitter from resampling is stitched contiguously. Used on
+/// one queue at a time.
 final class TrackPCM {
-    private let output: AVAssetReaderTrackOutput
-    /// Frames from `start` on, from index `head`, two values a frame
-    private var samples = [Float]()
-    private var head = 0
-    private var start: Int64 = 0
-    private var started = false
+    /// A contiguous run of decoded interleaved stereo frames starting at timeline frame `start`
+    private struct Segment {
+        var start: Int64
+        var samples: [Float]
+        var head: Int = 0
+        var available: Int { (samples.count - head) / 2 }
+        var end: Int64 { start + Int64(available) }
+    }
+
+    /// Maximum PTS rounding jitter (in samples) treated as contiguous audio (avoids 1-sample clicks when resampling)
+    private static let contiguousJitter: Int64 = 2
+
+    private let nextBuffer: () -> CMSampleBuffer?
+    private var segments = [Segment]()
     private var ended = false
     private var incoming = [Float]()
     /// How many frames earlier than its buffers say the track goes into the mix
     private let earlier: Int64
 
-    init(_ output: AVAssetReaderTrackOutput, earlier: Int64 = 0) {
-        self.output = output
+    convenience init(_ output: AVAssetReaderTrackOutput, earlier: Int64 = 0) {
+        self.init(earlier: earlier) { output.copyNextSampleBuffer() }
+    }
+
+    init(earlier: Int64 = 0, next: @escaping () -> CMSampleBuffer?) {
         self.earlier = earlier
+        self.nextBuffer = next
     }
 
     /// Copies the samples of an interleaved stereo float buffer into `samples` (made large enough); returns how many
@@ -1142,60 +1565,87 @@ final class TrackPCM {
         return status == kCMBlockBufferNoErr ? count / 2 : nil
     }
 
-    private var available: Int { (samples.count - head) / 2 }
-
     /// Reads what is left of the track, which the mix does not need
     func drain() {
         while !ended {
-            if output.copyNextSampleBuffer() == nil { ended = true }
+            if nextBuffer() == nil { ended = true }
         }
-        samples = []
-        head = 0
+        segments = []
     }
 
     /// Adds the frames `from` to `from + count` of the track, each times `gains[i]` (1 without gains), into `mix`
     /// (interleaved stereo, `count` frames). Frames before `from` are let go: the mix only goes forward.
     func add(into mix: inout [Float], from: Int64, count: Int, gains: [Float]?) {
         let needed = from + Int64(count)
-        while !ended && (!started || start + Int64(available) < needed) {
-            guard let buffer = output.copyNextSampleBuffer() else {
+        while !ended && (segments.last?.end ?? Int64.min) < needed {
+            guard let buffer = nextBuffer() else {
                 ended = true
                 break
             }
             guard let frames = TrackPCM.copy(buffer, into: &incoming) else { continue }
-            let first = Int64((CMTimeGetSeconds(buffer.presentationTimeStamp) * RecordingMixer.sampleRate).rounded()) - earlier
-            if !started {
-                started = true
-                start = first
+            guard let ptsFrame = RecordingMixer.frameIndex(seconds: CMTimeGetSeconds(buffer.presentationTimeStamp)) else { continue }
+            let first = ptsFrame - earlier
+            if let lastIndex = segments.indices.last {
+                let expected = segments[lastIndex].end
+                let delta = first - expected
+                if abs(delta) <= TrackPCM.contiguousJitter {
+                    // Resampling jitter (±1–2 samples): append contiguously without inserting a zero click or dropping samples
+                    segments[lastIndex].samples.append(contentsOf: incoming[0..<(frames * 2)])
+                } else if delta > TrackPCM.contiguousJitter {
+                    // Sparse gap: keep a new segment starting at `first` without materializing zeros
+                    if first + Int64(frames) > from {
+                        let skip = first < from ? Int(min(Int64(frames), from - first)) : 0
+                        if skip < frames {
+                            segments.append(Segment(start: first + Int64(skip), samples: Array(incoming[(skip * 2)..<(frames * 2)])))
+                        }
+                    }
+                } else {
+                    // Overlap past jitter threshold: skip already-covered frames
+                    let skip = Int(min(Int64(frames), expected - first))
+                    if skip < frames {
+                        segments[lastIndex].samples.append(contentsOf: incoming[(skip * 2)..<(frames * 2)])
+                    }
+                }
+            } else {
+                guard first + Int64(frames) > from else { continue }
+                let skip = first < from ? Int(min(Int64(frames), from - first)) : 0
+                if skip < frames {
+                    segments.append(Segment(start: first + Int64(skip), samples: Array(incoming[(skip * 2)..<(frames * 2)])))
+                }
             }
-            let expected = start + Int64(available)
-            var skip = 0
-            if first > expected {
-                samples.append(contentsOf: repeatElement(0, count: Int(first - expected) * 2))
-            } else if first < expected {
-                skip = Int(min(Int64(frames), expected - first))
-            }
-            if skip < frames { samples.append(contentsOf: incoming[(skip * 2)..<(frames * 2)]) }
         }
-        guard started else { return }
-        if from > start {
-            let drop = Int(min(from - start, Int64(available)))
-            head += drop * 2
-            start += Int64(drop)
-            if head > 65536 {
-                samples.removeFirst(head)
-                head = 0
+        while !segments.isEmpty {
+            if segments[0].end <= from {
+                segments.removeFirst()
+            } else if from > segments[0].start {
+                let drop = Int(from - segments[0].start)
+                segments[0].head += drop * 2
+                segments[0].start = from
+                if segments[0].head > 65536 {
+                    segments[0].samples.removeFirst(segments[0].head)
+                    segments[0].head = 0
+                }
+                break
+            } else {
+                break
             }
         }
-        let offset = Int(min(Int64(count), max(0, start - from)))
-        let frames = min(count - offset, available)
-        guard frames > 0 else { return }
-        samples.withUnsafeBufferPointer { source in
-            for index in 0..<frames {
-                let gain = gains?[offset + index] ?? 1
-                let at = (offset + index) * 2, from = head + index * 2
-                mix[at] += source[from] * gain
-                mix[at + 1] += source[from + 1] * gain
+        for segment in segments {
+            guard segment.start < needed else { break }
+            let segStart = max(from, segment.start)
+            let segEnd = min(needed, segment.end)
+            let segFrames = Int(segEnd - segStart)
+            guard segFrames > 0 else { continue }
+            let mixOffset = Int(segStart - from)
+            let srcOffset = segment.head + Int(segStart - segment.start) * 2
+            segment.samples.withUnsafeBufferPointer { source in
+                for index in 0..<segFrames {
+                    let gain = gains?[mixOffset + index] ?? 1
+                    let at = (mixOffset + index) * 2
+                    let src = srcOffset + index * 2
+                    mix[at] += source[src] * gain
+                    mix[at + 1] += source[src + 1] * gain
+                }
             }
         }
     }
@@ -1357,26 +1807,39 @@ final class MixedAudio {
 /// The RMS level of audio every `SystemAudioChoice.block` seconds, all channels together
 struct BlockLevels {
     private let size: Int64
+    private let maxBlocks: Int
     private var sums = [Double]()
     private var counts = [Int]()
 
-    init(rate: Double) {
+    init(rate: Double, maxSeconds: Double? = nil) {
         size = max(1, Int64((rate * SystemAudioChoice.block).rounded()))
+        let capSeconds = max(60, (maxSeconds.flatMap { $0.isFinite ? $0 : nil } ?? 24 * 3600) + 60)
+        maxBlocks = min(8_640_000, Int((capSeconds / SystemAudioChoice.block).rounded(.up)))
     }
 
     /// `frames` frames of `channels` interleaved samples, the first at frame `first`
     mutating func add(_ samples: UnsafeBufferPointer<Float>, frames: Int, channels: Int, at first: Int64) {
-        guard frames > 0, channels > 0, first >= 0 else { return }
-        let last = Int((first + Int64(frames) - 1) / size)
+        guard frames > 0, channels > 0 else { return }
+        // Clip leading negative-PTS frames (e.g. AAC priming) instead of dropping the whole buffer
+        let skip = first < 0 ? Int(min(Int64(frames), -first)) : 0
+        guard skip < frames else { return }
+        let startFrame = first + Int64(skip)
+        let maxFrame = Int64(maxBlocks) * size
+        guard startFrame < maxFrame else { return }
+        let usable = Int(min(Int64(frames - skip), maxFrame - startFrame))
+        guard usable > 0 else { return }
+        let last = Int((startFrame + Int64(usable) - 1) / size)
         if sums.count <= last {
             sums.append(contentsOf: repeatElement(0, count: last + 1 - sums.count))
             counts.append(contentsOf: repeatElement(0, count: last + 1 - counts.count))
         }
-        for frame in 0..<frames {
-            let block = Int((first + Int64(frame)) / size)
+        for offset in 0..<usable {
+            let frame = skip + offset
+            let block = Int((startFrame + Int64(offset)) / size)
             var sum = 0.0
             for channel in 0..<channels {
-                let value = Double(samples[frame * channels + channel])
+                let raw = samples[frame * channels + channel]
+                let value = raw.isFinite ? Double(raw) : 0.0
                 sum += value * value
             }
             sums[block] += sum

@@ -18,7 +18,7 @@ final class SleepAssertion {
 
     /// `display: false` only keeps the system from sleeping, which is enough for work that needs no screen
     init(reason: String, display: Bool = true) {
-        let type = (display ? "PreventUserIdleDisplaySleep" : "PreventUserIdleSystemSleep") as CFString
+        let type = (display ? kIOPMAssertionTypePreventUserIdleDisplaySleep : kIOPMAssertionTypePreventUserIdleSystemSleep) as CFString
         var id = IOPMAssertionID(0)
         let result = IOPMAssertionCreateWithName(type, IOPMAssertionLevel(kIOPMAssertionLevelOn), reason as CFString, &id)
         if result == kIOReturnSuccess {
